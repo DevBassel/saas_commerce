@@ -1,0 +1,40 @@
+{
+  "runs": [
+    {
+      "date": "2026-11-20T18:57:03.843112+00:00",
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "files": 204
+    },
+    {
+      "date": "2026-11-20T19:00:17.026041+00:00",
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "files": 204
+    },
+    {
+      "date": "2026-11-20T19:21:03.237762+00:00",
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "files": 204
+    },
+    {
+      "date": "2026-11-20T19:43:53.097979+00:00",
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "files": 204
+    },
+    {
+      "date": "2026-11-28T20:42:38.670038+00:00",
+      "mode": "incremental-preview",
+      "input_tokens": null,
+      "output_tokens": null,
+      "files": 3,
+      "metering": "unavailable: host agent result contained no usage field"
+    }
+  ],
+  "total_input_tokens": 0,
+  "total_output_tokens": 0,
+  "unmetered_runs": 1,
+  "totals_note": "Numeric totals contain recorded usage only; unavailable counts are not zero."
+}

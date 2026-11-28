@@ -13,8 +13,16 @@
       "cache_write_input_tokens": 43732,
       "cache_read_input_tokens": 146054,
       "files": 26
+    },
+    {
+      "date": "2026-11-28T20:38:39.271737+00:00",
+      "input_tokens": 17676,
+      "output_tokens": 42317,
+      "cache_write_input_tokens": 174569,
+      "cache_read_input_tokens": 643820,
+      "files": 3
     }
   ],
-  "total_input_tokens": 2051,
-  "total_output_tokens": 5927
+  "total_input_tokens": 19727,
+  "total_output_tokens": 48244
 }
