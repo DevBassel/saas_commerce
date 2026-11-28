@@ -1,21 +1,23 @@
-# AGENTS.md — apps/tenant_store (`tenant_store`)
+# AGENTS.md — apps/store-frontend (`store-frontend`)
 
 Public, SEO-oriented customer storefront. Next.js 16 App Router + React 19 + NextAuth v4 +
 Tailwind v4 + shadcn/ui (`base-rhea` style over Base UI primitives) + Stripe.
 
-The root `AGENTS.md` covers cross-app contracts. This file is authoritative for this app.
+See the [root `AGENTS.md`](../../AGENTS.md) for cross-app contracts. This guide covers the storefront.
 
 ## Commands
 
 Run from the repository root with a filter, or from the app directory.
 
-- `pnpm --filter tenant_store dev` — `next dev` on **port 3000**.
-- `pnpm --filter tenant_store build` — `next build`.
-- `pnpm --filter tenant_store start` — `next start` on port 3000.
-- `pnpm --filter tenant_store lint` — `eslint` (auto-discovers `eslint.config.mjs`).
-- `pnpm --filter tenant_store typecheck` — `tsc --noEmit`.
+- `pnpm --filter store-frontend dev` — `next dev` on **port 3000**.
+- `pnpm --filter store-frontend build` — `next build`.
+- `pnpm --filter store-frontend start` — `next start` on port 3000.
+- `pnpm --filter store-frontend lint` — `eslint` (auto-discovers `eslint.config.mjs`).
+- `pnpm --filter store-frontend typecheck` — `tsc --noEmit`.
 
-There is **no `test` task** and no test runner or test files. Do not add one.
+Use `typecheck` and `lint` for routine checks; there is no `test` task. Do not add a test runner.
+For routing changes, check `/` on the platform apex and a known tenant subdomain. With
+`NEXT_PUBLIC_ALLOW_SUBDOMAIN=false`, also check that tenant links retain `?tenant=<slug>` on the apex.
 
 ## Tenant resolution
 
@@ -51,8 +53,8 @@ There is **no `test` task** and no test runner or test files. Do not add one.
   paths to `/`; no slug on the platform host serves `/`, `/home`, `/plans`, `/register-store` and
   redirects tenant-only paths to `/`. Tenant public paths pass without auth (`/`, `/login`,
   `/register`, `/verify-email`, `/forgot-password`, `/reset-password`, `/products`, `/api/refresh`,
-  `/products/*`); everything else keeps the refresh-then-session protection (a bare `getToken`
-  check that redirects to `/login?callbackUrl=…`, replacing the old `withAuth` middleware).
+  `/products/*`). On protected routes, the proxy sends sessions with `verified === false` to
+  `/verify-email` before checking for token rotation. Guests go to `/login` with a `callbackUrl`.
 - Context is decided by host and (in param mode) the validated `?tenant=` parameter, never by path;
   `x-tenant-slug` is attached to tenant requests only and deleted for platform/invalid hosts.
 - A host whose label does not resolve to a tenant is a hard 404: the tenant layout calls `notFound()`
@@ -67,10 +69,11 @@ Server components unless noted. Two route groups carry two root layouts (each ow
 - `src/app/(tenant)/layout.tsx` — storefront shell. Fetches store info (`loadStoreInfo`) and calls
   `notFound()` for an unknown tenant, wraps `Providers` + `TenantSlugProvider` (the trusted tenant
   slug for client navigation) + `CurrencyProvider`, `NavBar`, `Toaster`, and exports
-  `generateMetadata` (store name/description, `metadataBase` from the request host). Dark mode is
-  hardcoded on `<html>`; there is no toggle.
+  `generateMetadata` (store name/description, `metadataBase` from the request host).
+  `src/components/providers.tsx` uses `next-themes` with a dark default and system detection off;
+  `NavBar` toggles light/dark and the preference persists under `tenant-store-theme`.
 - `src/app/(platform)/layout.tsx` — platform shell (apex). Static: it never calls `headers()` or
-  `loadStoreInfo`; it has its own nav and `Toaster` (no storefront `NavBar`).
+  `loadStoreInfo`; it sets `dark` on `<html>` and has its own nav and `Toaster`.
 - Tenant pages under `src/app/(tenant)/`: `/` (Home, server component), `/login`, `/register`,
   `/verify-email`, `/forgot-password`, `/reset-password`, `/products`, `/products/[productId]`
   (numeric id, `Number(productId)`; calls `notFound()` and exports `generateMetadata`), `/cart`,
@@ -107,34 +110,35 @@ is never used for routing or fetching here.
   `jti`), so exactly one refresh may run at a time.
 - Shared rotation logic lives in `src/lib/auth/refresh.ts` (`requestTokenRotation`,
   `encodeRotatedSession`), used by both refresh paths: the proxy before render, and the browser
-  single-flight `POST /api/refresh`. This shares the contract but does not lock the two runtimes
-  (edge proxy vs Node route); keep the "server never refreshes mid-render" invariant.
-- A **failed** refresh signs the user out rather than failing open. When the proxy attempts a
-  rotation for an expired access token and it does not succeed, it clears the session cookie and
-  redirects to `/login?callbackUrl=…`. The browser interceptor already calls `signOut` when
-  `/api/refresh` returns 401.
+  single-flight `POST /api/refresh`. The two paths do not share a lock. Never refresh mid-render.
+- A failed proxy rotation clears the session cookie and redirects to `/login` with a `callbackUrl`.
+  The browser interceptor signs out only when `/api/refresh` returns 401; network and 5xx errors
+  leave the session intact.
 - `apiClient` is isomorphic. Server usage calls `getServerSession` + `next/headers`; browser usage
   calls `getSession` + `window.location`. Both derive the tenant from the trusted `x-tenant-slug`
   header (server) or the host label with the `?tenant=` fallback when the flag is off (browser); the
   browser single-flight `POST /api/refresh` carries the tenant parameter so it is never mistaken for
-  a platform request. The cookie dependency makes catalog pages render dynamically, not ISR-cached.
+  a platform request. Catalog pages resolve the tenant per request; they are not ISR-cached.
 - NextAuth's `/api/auth/*` routes are **excluded from the proxy matcher**, so `authorize` (credentials
   login) never sees an `x-tenant-slug` header — in `?tenant=` mode the host is the apex and there is
   no host slug either. The login form therefore passes the resolved tenant as a `tenant` credential
   and `authorize` sets the header explicitly (`src/lib/auth.ts`); without it the backend rejects
   login with `400 Tenant not resolvable`. Empty in subdomain mode, where the host resolves it.
+- Logout (`src/api/authApi.ts`) posts `/auth/logout`, then signs out locally and returns to the
+  tenant's `/login` even if the backend call fails.
 
 ## API client and data fetching
 
 - `src/api/apiClient.ts` is an axios instance with `baseURL: NEXT_PUBLIC_BACKEND_URL`. The request
-  interceptor attaches `Authorization: Bearer <accessToken>` and `x-tenant-slug`. A 401 on a browser
-  request triggers a single-flight `/api/refresh` and one retry; server 401s reject.
+  interceptor attaches `Authorization: Bearer <accessToken>` and `x-tenant-slug` when available.
+  A browser 401 with an expired access token triggers a single-flight `/api/refresh` and at most
+  one retry; server 401s reject.
 - Browser code talks to the backend **directly**; there is no Next route-handler proxy holding JWTs.
   `src/lib/api.ts`, `src/lib/client-api.ts`, and `src/lib/session.ts` do not exist.
-- `src/lib/tenant/index.ts` `loadStoreInfo()` is the only fetch with a cache setting: per-tenant
-  `next: { revalidate: 60, tags: ["store", "store:<slug>"] }`, with the slug repeated in the URL
-  (`?tenant=<slug>`) because the Next Data Cache key ignores the `x-tenant-slug` header. No route
-  exports `revalidate` or `dynamic` yet.
+- `loadStoreInfo()` (`src/lib/tenant/index.ts`) caches store info for 60 seconds with `store` and
+  `store:<slug>` tags. Keep the slug in the fetch URL as well as the header so each tenant has a
+  distinct cache entry. Platform plans (`src/api/plansApi.ts`) use a separate `platform:plans`
+  tag and a 300-second revalidation interval, with no tenant header.
 - API modules: `src/api/productsApi.ts`, `categoriesApi.ts`, `cartApi.ts`, `orderApi.ts`,
   `addressesApi.ts`, `paymentsApi.ts`, `couponsApi.ts`, `authApi.ts`, `otpApi.ts`.
 - The `/products` Server Component is the one public catalog path with a deliberate transport
@@ -181,8 +185,10 @@ is never used for routing or fetching here.
   reload, and clears the context after verification. `/forgot-password` still requests a
   `PASSWORD_RESET` code and routes to `/reset-password?email=…`, which confirms it. All three pages
   are public in `src/proxy.ts`. Request endpoints always return 200 (anti-enumeration).
-- `src/lib/auth.ts` `authorize` rethrows the backend error `code` (e.g. `EMAIL_NOT_VERIFIED`), and
-  `/login` surfaces a verify link when it sees that code.
+- `/login` uses `signIn("credentials", { redirect: false })`. On `EMAIL_NOT_VERIFIED` or a
+  successful sign-in with `session.user.verified === false`, the form saves the verification
+  context and navigates directly to `/verify-email` instead of the callback. Verification success
+  returns the shopper to `/login`.
 
 ## Cart, checkout, payments, orders
 
@@ -191,16 +197,16 @@ is never used for routing or fetching here.
 - Checkout (`src/components/cart/PlaceOrder.tsx`): pick or create an address
   (`GET/POST /addresses`), then `POST /orders { addressId }`, then Stripe.
 - Payments (`src/api/paymentsApi.ts`, `StripePaymentStep.tsx`): `POST /payments/stripe { orderId }`
-  returns a `clientSecret`; `stripe.confirmPayment` uses
-  `return_url: ${origin}/orders?payment=return` and `redirect: "if_required"`. When the publishable
-  key is missing, `stripePromise` is null and the UI shows "Payments are not configured".
+  returns a `clientSecret`. `stripe.confirmPayment` uses `redirect: "if_required"`; build the
+  return URL for `/orders?payment=return` with `withTenantParam` so it keeps the tenant. When the
+  publishable key is missing, `stripePromise` is null and the UI shows "Payments are not configured".
 - Orders: `GET /orders`, `GET /orders/:id`, `PATCH /orders/:id/cancel` (owner may cancel `PENDING`
   or `CONFIRMED`), `PATCH /orders/:id/return` (only `DELIVERED`). `OrderPaymentWatcher.tsx` polls
   pending orders after `?payment=return`. A paid cancellation may return
   `paymentStatus = REFUND_PENDING`; the order card hides Cancel and reports that Stripe confirmation is pending
   instead of claiming the order is already cancelled.
-- Auth flows: login via `signIn("credentials", { redirect: false })`; register posts
-  `/auth/register` then routes to `/verify-email`; logout posts `/auth/logout` then `signOut`.
+- Order rows (`src/components/cart/orderItem.tsx`) navigate to `/products/<id>` with
+  `useTenantRouter` only when the item still has a `productId`.
 
 ## UI and styling
 
@@ -209,7 +215,9 @@ is never used for routing or fetching here.
   (**not** Radix); Base UI's `render={<Button/>}` trigger pattern is used in dialogs.
 - Tailwind v4 is CSS-first (`src/app/globals.css` with `@import "tailwindcss"` and `@theme inline`
   tokens); there is no `tailwind.config.*`. `cn()` is `twMerge(clsx(...))` in `src/lib/utils.ts`.
-- `pagination.tsx` is used by `/products` and `/orders`; `tooltip.tsx` is unused so far.
+- Use semantic colors such as `bg-background` and `text-foreground` for tenant UI so both themes
+  work. `/login`, `/register`, and `/forgot-password` share `src/components/auth/TenantAuthShell.tsx`;
+  keep form links and redirects tenant-aware.
 
 ## Environment
 
@@ -239,5 +247,6 @@ for a local Windows build.
 - In `?tenant=` mode only the product-detail canonical (`products/[productId]`) includes the tenant
   parameter; the storefront home and product list have no per-tenant canonical, so indexable URLs
   there are not tenant-distinct. Extend `generateMetadata` if that SEO treatment is needed.
-- Secrets hygiene: `.env.local` holds a live-looking `NEXTAUTH_SECRET` and a Stripe test key.
-  `.gitignore` does not currently cover `.env.production.local`, which exists as a placeholder file.
+- Use `.env.example` for names and placeholders. `.gitignore` covers `.env*.local`; do not print
+  or commit local values. `NEXTAUTH_SECRET` stays server-side. `NEXT_PUBLIC_*` values are visible
+  to the browser: use only Stripe's publishable key here, never a Stripe secret or webhook secret.

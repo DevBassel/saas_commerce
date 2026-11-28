@@ -122,7 +122,7 @@ A modern, responsive storefront built with **Next.js 16**, **React 19**, and **T
 ## 📁 Project Structure
 
 ```
-store_ui/
+apps/store-frontend/
 ├── src/
 │   ├── app/                             # Next.js App Router pages
 │   │   ├── layout.tsx                   # Root layout (Providers, NavBar, Toaster)
@@ -195,24 +195,20 @@ store_ui/
 
 - **Node.js** ≥ 20
 - **pnpm** (recommended) or npm
-- The **backend API** running at `http://localhost:4000` (see [backend README](../backend/README.md))
+- The **backend API** running at `http://localhost:4000` (see [API README](../api/README.md))
 - A **Stripe** account (for the publishable key)
 
 ### Installation
 
 ```bash
-# Navigate to the frontend directory
-cd store_ui
-
-# Install dependencies
+# From the repository root, install workspace dependencies
 pnpm install
 
 # Copy and configure environment variables
-cp .env.example .env.local
-# Edit .env.local with your values (see below)
+cp apps/store-frontend/.env.example apps/store-frontend/.env.local
 
 # Start the development server
-pnpm run dev
+pnpm --filter store-frontend dev
 ```
 
 The app will be available at `http://localhost:3000`.

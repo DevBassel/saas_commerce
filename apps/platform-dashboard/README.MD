@@ -1,4 +1,4 @@
-# tenant_dash
+# platform-dashboard
 
 <div align="center" style="margin: 30px;">
     <a href="https://refine.dev">
@@ -43,28 +43,6 @@ To learn more about **Refine**, please check out the [Documentation](https://ref
 - **shadcn/ui** [Docs](https://refine.dev/docs/guides-concepts/general-concepts/#headless-concept)
 - **React Router** [Docs](https://refine.dev/docs/core/providers/router-provider/)
 - **Custom Auth Provider** [Docs](https://refine.dev/docs/core/providers/auth-provider/)
-
-## Authentication & Authorization
-
-- Auth is handled by a custom Refine `authProvider` (`src/providers/auth.ts`) backed by a REST
-  API. Access/refresh tokens are stored in `localStorage` and attached by an Axios interceptor
-  (`src/api/client.ts`).
-- The tenant is inferred from the hostname subdomain and sent as `x-tenant-slug`. The frontend
-  performs a best-effort check that the session tenant matches the host (`src/api/tenant.ts`);
-  **this is a UX guard only**.
-- The application is currently **single-role** (tenant owner). There is no frontend
-  authorization/RBAC layer. **The backend MUST enforce authentication and authorization
-  independently.** Frontend checks must never be treated as a security boundary.
-- `refresh` is attempted against `POST /api/v1/auth/refresh` on a 401 response; failure clears
-  the session and redirects to `/login`.
-
-## Environment
-
-Copy `.env.example` to `.env` and set:
-
-```bash
-VITE_API_URL=https://api.example.com/api/v1
-```
 
 ## License
 

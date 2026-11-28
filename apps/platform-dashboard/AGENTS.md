@@ -1,36 +1,38 @@
-# AGENTS.md — apps/super_admin_dashboard (`super_admin_dash`)
+# AGENTS.md — apps/platform-dashboard (`platform-dashboard`)
 
 Platform (super admin) console for tenant provisioning, tenant lifecycle, platform payments, and
 currency requests. Refine v5 + Vite 6 + React 19 + React Router 7 + axios, Tailwind v4, shadcn/ui
 (style `new-york`, base color `neutral`), Radix primitives.
 
-The root `AGENTS.md` covers cross-app contracts. This file is authoritative for this app.
+See the [root AGENTS.md](../../AGENTS.md) for workspace commands and cross-app contracts.
 
 ## Commands
 
 Run from the repository root with a filter, or from the app directory.
 
-- `pnpm --filter super_admin_dash dev` — `refine dev` on **port 5173** (`strictPort`).
-- `pnpm --filter super_admin_dash build` — `tsc && refine build`.
-- `pnpm --filter super_admin_dash typecheck` — `tsc --noEmit`.
-- `pnpm --filter super_admin_dash lint` — `eslint .` (flat config, no Prettier).
-- `pnpm --filter super_admin_dash start` — `refine start`.
+- `pnpm --filter platform-dashboard dev` — `refine dev` on **port 5173** (`strictPort`).
+- `pnpm --filter platform-dashboard build` — `tsc && refine build`.
+- `pnpm --filter platform-dashboard typecheck` — `tsc --noEmit`.
+- `pnpm --filter platform-dashboard lint` — `eslint .` (flat config, no Prettier).
+- `pnpm --filter platform-dashboard refine start`: previews a standalone `dist` build via the `refine` script.
 
-There is **no `test` task** and no test runner or test files. Do not add one; Turborepo skips
-packages without the script and the app was intentionally not set up for tests.
+There is no app `test` script. Use `typecheck` and `lint` for this package; the workspace
+`pnpm test` does not run platform-dashboard tests.
 
 ## Platform scope
 
-This console is **not tenant-scoped**. It never sends `x-tenant-slug`; it authenticates as a
-platform super admin and calls only `platform/*` endpoints with `Authorization: Bearer <access>`.
-The tenant-scoped console is `apps/store_owner_dashboard`.
+This console authenticates as a platform super admin and does not send `x-tenant-slug`.
+Management calls use `platform/*`; login, refresh, and store registration use `auth/*`.
+The dashboard also calls `GET health`.
+The tenant-scoped console is `apps/store-dashboard`.
 
 ## Layout and routing
 
 - Entry is `src/index.tsx` (`index.html` loads `/src/index.tsx`); `src/App.tsx` wires
   `BrowserRouter → ErrorBoundary → RefineKbarProvider → ThemeProvider → Devtools (dev-only) → Refine`.
 - Routing is React Router v7 `<Routes>`. Auth-gated routes render inside `Layout`; `/login` is
-  wrapped by an `Authenticated` group that redirects signed-in users to `platform/tenants`.
+  wrapped by an `Authenticated` group that redirects signed-in visitors to the `platform/tenants`
+  resource: `/tenants` in dev, `/platform/tenants` when embedded.
 - Routes: `/` dashboard; `/tenants`, `/tenants/create`, `/tenants/show/:id`; `/payments`,
   `/payments/show/:id`; `/currency-requests`; `/subscription-plans`,
   `/subscription-plans/create`, `/subscription-plans/edit/:id`; `/login`; `*` → `ErrorComponent`.
@@ -40,9 +42,10 @@ The tenant-scoped console is `apps/store_owner_dashboard`.
   `platform/payments`, `platform/currency-requests`, `platform/subscription-plans`. The sidebar is
   generated from `useMenu()`.
 - `syncWithLocation: true` is set globally and on the list views, so list state lives in the URL.
-- Devtools (`@refinedev/devtools`) are gated behind `import.meta.env.DEV` (same pattern as
-  `tenant_dash`), so the package is tree-shaken out of production builds. They bind port 5001 by
-  default; set `REFINE_DEVTOOLS_PORT` when running both dashboards.
+- `src/App.tsx` statically imports `@refinedev/devtools`; the provider and panel only mount under
+  `import.meta.env.DEV`, so Vite can drop the UI in production. As in `store-dashboard`, the
+  devtools server defaults to `5001`, separate from Vite's `5173`; set a different
+  `REFINE_DEVTOOLS_PORT` for one dashboard when running both.
 
 ## Auth and token storage
 
@@ -66,7 +69,8 @@ The tenant-scoped console is `apps/store_owner_dashboard`.
   - Response interceptor: on 401 for a non-auth endpoint, retries once after a single-flight refresh;
     redirects to `/login` only when the refresh token is gone.
   - `toApiError` normalizes axios errors and joins array `message` values.
-- Endpoint modules: `auth.api.ts`, `tenants.api.ts`, `payments.api.ts`, `currency-requests.api.ts`.
+- Endpoint modules: `auth.api.ts`, `tenants.api.ts`, `payments.api.ts`, `currency-requests.api.ts`,
+  `subscriptions.api.ts`, and `health.api.ts`.
 - `VITE_API_URL` defaults to `http://localhost:4000/api/v1`.
 
 ### Endpoints used
@@ -107,21 +111,24 @@ The tenant-scoped console is `apps/store_owner_dashboard`.
 
 ## Environment
 
-Only `VITE_API_URL` is read (`src/api/constants.ts`). Copy `.env.example` to `.env`; the value is
-inlined at build time, so change it before building.
+The client API URL (`VITE_API_URL` in `src/api/constants.ts`) is inlined at build time. When using
+`.env.example` locally, replace its example URL or leave the variable unset for the localhost default.
 
 ## Build output and base path
 
-- `pnpm --filter super_admin_dash build` is an **embedded** production build for the API. Vite
+- `pnpm --filter platform-dashboard build` is an **embedded** production build for the API. Vite
   writes to `apps/api/static`, sets `base: "/platform/"`, and keeps `emptyOutDir` off so sibling
   files in the API static directory are preserved. The API serves it at `/platform`.
+- Build the embedded dashboard **before** packaging the API image. `apps/api/Dockerfile` copies
+  the gitignored `apps/api/static` directory instead of running Vite. Its `index.html` should
+  reference `/platform/assets/`.
 - `BrowserRouter` derives its `basename` from `import.meta.env.BASE_URL` (`/` in dev,
   `/platform/` embedded, with the trailing slash stripped). `unauthenticatedRedirect` in
   `src/api/client.ts` prefixes `BASE_URL` for the same reason, so dev URLs remain
   `localhost:5173/login`.
-- `BUILD_STANDALONE=true` produces a standalone `dist` build with `outDir: dist`, `base: "/"`, and
-  `emptyOutDir`; the API image does not set it.
-- `apps/super_admin_dashboard/turbo.json` declares the embedded output
+- `BUILD_STANDALONE=true` writes a clean `apps/platform-dashboard/dist` with `base: "/"`.
+  This is the output used by `refine start`, not the directory served by the API.
+- `apps/platform-dashboard/turbo.json` declares the embedded output
   (`$TURBO_ROOT$/apps/api/static/**`) and hashes `BUILD_STANDALONE`.
 - `vite.config.ts` splits production output with `manualChunks` (path-normalized for Windows):
   `react` (React/React DOM/scheduler), `refine` (`@refinedev/core`, `devtools-internal`,
@@ -130,14 +137,11 @@ inlined at build time, so change it before building.
   dev-only `devtools` group. Route pages are separate lazy chunks. Do **not** group all
   `@radix-ui/*`, `lucide-react`, or `sonner`: the layout needs them initially, so a broad group
   would pull lazy-route members back into the initial load.
-- Measured on a standalone (`BUILD_STANDALONE=true`) build: initial JavaScript dropped from
-  1,073.62 kB (330.16 kB gzip, one chunk) to 782.05 kB (252.00 kB gzip) across entry + preloaded
-  `react`, `router`, `refine`, and `http` chunks; no chunk exceeds the 500 kB warning threshold.
 
 ## Pitfalls
 
-- `tsconfig.json` enables `strict` and `noUnusedParameters`; unused imports fail `typecheck` and
-  `build`.
+- `tsconfig.json` enables `strict` and `noUnusedParameters`, but sets `noUnusedLocals: false`.
+  Unused imports alone do not fail `tsc`.
 - `authProvider.getIdentity` returns `{ id, name, roles }`, but `UserAvatar`/`UserInfo` expect
   `{ firstName, lastName, fullName, ... }`. Avatar initials and identity text render blank until that
   shape is aligned.
@@ -147,5 +151,5 @@ inlined at build time, so change it before building.
 - Unused boilerplate: `@refinedev/rest`, `@refinedev/simple-rest`, `@refinedev/react-hook-form`,
   `sign-up-form.tsx`, `forgot-password-form.tsx`, and `edit-view.tsx` are declared/present but not
   wired. Do not wire them up unless intended.
-- Do not rename the package (`super_admin_dash`) or the `localStorage` keys; Turborepo filters and
-  saved admin sessions depend on them.
+- `platform-dashboard` identifies the package in pnpm/Turbo filters. The `saas-admin-*` keys in
+  `localStorage` are independent of that name; keep them stable for existing admin sessions.

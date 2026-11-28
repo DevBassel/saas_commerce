@@ -1,24 +1,24 @@
-# AGENTS.md — apps/store_owner_dashboard (`tenant_dash`)
+# AGENTS.md — apps/store-dashboard (`store-dashboard`)
 
 Tenant (store owner) admin console. Refine v5 + Vite 6 + React 19 + React Router 7 + axios,
 Tailwind v4, shadcn/ui (style `new-york`), Radix primitives, Vitest.
 
-The root `AGENTS.md` covers cross-app contracts. This file is authoritative for this app.
+See the [root AGENTS.md](../../AGENTS.md) for workspace commands and cross-app contracts.
 
 ## Commands
 
 Run from the repository root with a filter, or from the app directory.
 
-- `pnpm --filter tenant_dash dev` — `refine dev` on **port 5174** (`strictPort`).
-- `pnpm --filter tenant_dash build` — `tsc && refine build`.
-- `pnpm --filter tenant_dash typecheck` — `tsc --noEmit`.
-- `pnpm --filter tenant_dash lint` — `eslint .` (flat config, no Prettier).
-- `pnpm --filter tenant_dash start` — `refine start`.
-- `pnpm --filter tenant_dash test` — `vitest run` (jsdom, `src/**/*.test.{ts,tsx}`).
+- `pnpm --filter store-dashboard dev` — `refine dev` on **port 5174** (`strictPort`).
+- `pnpm --filter store-dashboard build` — `tsc && refine build`.
+- `pnpm --filter store-dashboard typecheck` — `tsc --noEmit`.
+- `pnpm --filter store-dashboard lint` — `eslint .` (flat config, no Prettier).
+- `pnpm --filter store-dashboard start` — `refine start`.
+- `pnpm --filter store-dashboard test` — `vitest run` (jsdom, `src/**/*.test.{ts,tsx}`).
 
 ## Dev URL and tenant header
 
-The console is tenant-scoped by subdomain. Open `http://my-store.localhost:5174`, not
+In the default subdomain mode, open `http://my-store.localhost:5174`, not
 `http://localhost:5174`.
 
 - `src/api/tenant.ts` `getTenantSlug()` returns `null` for `localhost`, IPv4 addresses, and any host
@@ -30,7 +30,8 @@ The console is tenant-scoped by subdomain. Open `http://my-store.localhost:5174`
 - `src/providers/auth.ts` cross-checks the host slug against the JWT's tenant claim as a UX guard
   (skipped when the slug is `null`).
 
-Always develop against a tenant subdomain so both paths agree.
+Use a tenant hostname with at least three labels to exercise both the header and the client-side
+JWT check in this mode.
 
 ### Apex `?tenant=` mode
 
@@ -40,11 +41,12 @@ no middleware), so the tenant is resolved in the browser and attached by `apiCli
 - Gated by the build-time flag `VITE_ALLOW_SUBDOMAIN` (`allowSubdomain()`; only the literal string
   `"false"` turns subdomain mode off). Unset/empty/`true` keeps today's subdomain behavior
   byte-identical and ignores `?tenant=` and persistence entirely.
-- When the flag is off, `VITE_APP_ROOT_DOMAIN` (default `localhost`) classifies the host:
-  `<label>.<root>` is a tenant, `<root>`/`www.<root>` is the apex, anything else yields no tenant.
+- With `VITE_ALLOW_SUBDOMAIN=false`, a single valid tenant label under `VITE_APP_ROOT_DOMAIN`
+  (default `localhost`) supplies the host slug. The root and `www.<root>` are apex hosts; for local
+  apex development, open `http://localhost:5174/?tenant=my-store`.
 - Precedence in param mode: host label, then a valid `?tenant=<slug>`, then the per-tab
   `sessionStorage` key `tenant-slug` (persisted on read, kept across logout). Only a syntactically
-  valid slug counts (`isValidTenantSlug`). A newly seen valid param overwrites the stored slug.
+  valid slug counts (`isValidTenantSlug`). Without a host slug, a valid param replaces the stored slug.
 - Two entry points: `getTenantHeaderSlug()` (for `apiClient`; flag ON = first host label) and
   `getGuardTenantSlug()` (for `authProvider`; flag ON = strict `getTenantSlug()`). They intentionally
   differ so flag-ON behavior is unchanged.
@@ -60,19 +62,21 @@ no middleware), so the tenant is resolved in the browser and attached by `apiCli
 
 ## Layout and routing
 
-- Entry is `src/index.tsx` (`index.html` loads `/src/index.tsx`); `src/App.tsx` wires
-  `BrowserRouter → RefineKbarProvider → ThemeProvider → DevtoolsProvider → Refine`.
+- Entry is `src/index.tsx`. `src/App.tsx` mounts `TenantParamSync` inside `BrowserRouter` and
+  wraps the Refine providers in `ErrorBoundary`.
 - Routing is React Router v7 `<Routes>`, not resource-driven. Auth-gated routes render inside
   `Layout`; the public auth routes (`/login`, `/verify-email`, `/forgot-password`,
   `/reset-password`) are wrapped by an `Authenticated` group that redirects signed-in users away.
 - Routes: `/` dashboard; `/products`, `/products/create`, `/products/edit/:id`, `/products/show/:id`;
-  `/categories` + create/edit/show; `/orders`, `/orders/show/:id`; `/users`,
+  `/categories` and `/coupons` each have create/edit/show routes; `/orders`, `/orders/show/:id`; `/users`,
   `/users/admins`, `/users/customers`, `/users/create`, `/users/edit/:id`, `/users/show/:id`;
   `/settings/payments`, `/settings/store`, `/settings/subscription`; public `/login`, `/verify-email`, `/forgot-password`,
   `/reset-password`; `*` → `ErrorComponent`.
 - Refine resource/metadata definitions live in `src/lib/Resources.tsx`.
-- Devtools (`@refinedev/devtools`) are imported unconditionally and ship in the production bundle.
-  They bind port 5001 by default; set `REFINE_DEVTOOLS_PORT` when running both dashboards.
+- `src/App.tsx` statically imports `@refinedev/devtools`, but only mounts the provider and panel
+  when `import.meta.env.DEV` is true, so Vite can drop the UI in production. The devtools server
+  defaults to `5001`, separate from Vite's `5174`; set a different `REFINE_DEVTOOLS_PORT` for one
+  dashboard when running both.
 
 ## Auth and token storage
 
@@ -87,8 +91,8 @@ no middleware), so the tenant is resolved in the browser and attached by `apiCli
   present it calls the single-flight `refreshSession`.
 - Refresh (`POST auth/refresh` with `{ refresh_token }` + `x-tenant-slug`) is single-flight. A
   401/403 from refresh clears tokens (definitive); a transient error keeps them.
-- The frontend is single-role and has no route RBAC; the API is the security boundary.
-  `src/constants/users.ts` exposes rank helpers only for UX.
+- Store owners and staff share the authenticated routes. `src/constants/users.ts` provides role
+  helpers for UI actions; the API enforces permissions.
 
 ## API client
 
@@ -197,21 +201,20 @@ Self-serve checkout is **enabled** via Stripe Elements (re-introducing the purch
 
 ## Tests
 
-- `vitest.config.ts`: `environment: "jsdom"`, `include: ["src/**/*.test.{ts,tsx}"]`, alias `@`.
-  No setup file. Ten test files cover auth, constants, utils, api helpers, and form schemas.
+- `vitest.config.ts` runs `src/**/*.test.{ts,tsx}` in jsdom with `@` mapped to `src`.
+  To run just the tenant-resolution tests: `pnpm --filter store-dashboard test src/api/tenant.test.ts`.
 
 ## Environment
 
 `VITE_API_URL` is read in `src/api/constants.ts`; `VITE_ALLOW_SUBDOMAIN` and `VITE_APP_ROOT_DOMAIN`
 are read in `src/api/tenant.ts` at call time; `VITE_STRIPE_PUBLISHABLE_KEY` is read in
-`src/lib/stripe.ts` at module load. Copy `.env.example` to `.env`; all values are inlined at build
-time, so change them before building.
+`src/lib/stripe.ts` at module load. Values are inlined at build time. When using `.env.example`
+locally, replace its example `VITE_API_URL` or leave the variable unset for the localhost default.
 
 ## Pitfalls
 
 - `tsconfig.json` enables `strict`, `noUnusedLocals`, and `noUnusedParameters`; unused imports fail
   `typecheck` and `build`. `tsconfig.node.json` is orphaned, so `vite.config.ts` is not type-checked.
-- `src/components/refine-ui/form/sign-in-form.tsx` hard-codes default credentials
-  (`owner@example.com` / `12345678`) — treat as source truth, not a clean example.
-- Do not rename the package (`tenant_dash`) or the `localStorage` keys; Turborepo filters and saved
-  sessions depend on them.
+- The sign-in form starts with empty fields; use an account for the tenant selected in the URL.
+- `store-dashboard` identifies the package in pnpm/Turbo filters. The `tenant-*` session keys in
+  `localStorage` are independent of that name; keep them stable for existing sessions.

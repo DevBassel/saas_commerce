@@ -21,15 +21,15 @@ one `pnpm install`, Turborepo for task orchestration.
 | Path | Package | Stack | Dev port |
 | --- | --- | --- | --- |
 | `apps/api` | `saas_store_api` | NestJS 10 + TypeORM 0.3 + Postgres | 4000 |
-| `apps/store_owner_dashboard` | `tenant_dash` | Refine v5 + Vite 6 + React 19 | 5174 |
-| `apps/super_admin_dashboard` | `super_admin_dash` | Refine v5 + Vite 6 + React 19 | 5173 |
-| `apps/tenant_store` | `tenant_store` | Next.js 15 App Router + React 19 | 3000 |
+| `apps/store-dashboard` | `store-dashboard` | Refine v5 + Vite 6 + React 19 | 5174 |
+| `apps/platform-dashboard` | `platform-dashboard` | Refine v5 + Vite 6 + React 19 | 5173 |
+| `apps/store-frontend` | `store-frontend` | Next.js 16 App Router + React 19 | 3000 |
 
 `packages/*` is declared as a workspace glob but is intentionally empty for now.
 
 ## Requirements
 
-- Node.js `>=20` (the API image uses Node 26; the dashboards are built on Node 20-compatible Vite; the storefront runs Next.js 15 on Node 20+).
+- Node.js `>=20` (the dashboards use Vite; the storefront runs Next.js 16).
 - pnpm `12.4.1` (`corepack enable` honors the root `packageManager` field).
 - Docker + Docker Compose for the API and Redis (`compose.yaml` at the root). Postgres is external.
 
@@ -51,7 +51,7 @@ pnpm dev        # turbo run dev — API + both SPAs + storefront in parallel
 pnpm build      # turbo run build
 pnpm lint       # turbo run lint
 pnpm typecheck  # turbo run typecheck
-pnpm test       # turbo run test (super_admin_dash and tenant_store have no test task and are skipped)
+pnpm test       # turbo run test (platform-dashboard and store-frontend have no test task and are skipped)
 pnpm clean      # remove dist/, build/, coverage/, .turbo/, node_modules/ from all apps
 ```
 
@@ -60,13 +60,13 @@ first; the second one logs a non-fatal "port 5001 already in use" and keeps serv
 own port with `REFINE_DEVTOOLS_PORT` if the devtools UI matters. The SPA servers themselves use
 5174 and 5173.
 
-Target one app with a pnpm filter (package names are unchanged from the source repos):
+Target one app with its workspace package name:
 
 ```bash
 pnpm --filter saas_store_api build
-pnpm --filter tenant_dash test
-pnpm --filter super_admin_dash build
-pnpm --filter tenant_store build
+pnpm --filter store-dashboard test
+pnpm --filter platform-dashboard build
+pnpm --filter store-frontend build
 turbo run build --filter saas_store_api...
 ```
 
@@ -86,40 +86,40 @@ pnpm --filter saas_store_api test:e2e   # needs a live Postgres
 Integration verify scripts and the dev-DB reset are manual and need a live Postgres plus a real
 `apps/api/.env`; they are documented in `apps/api/AGENTS.md`.
 
-### `apps/store_owner_dashboard`
+### `apps/store-dashboard`
 
 ```bash
-pnpm --filter tenant_dash dev        # refine dev on http://localhost:5174
-pnpm --filter tenant_dash build
-pnpm --filter tenant_dash lint
-pnpm --filter tenant_dash typecheck
-pnpm --filter tenant_dash test       # Vitest
+pnpm --filter store-dashboard dev        # refine dev on http://localhost:5174
+pnpm --filter store-dashboard build
+pnpm --filter store-dashboard lint
+pnpm --filter store-dashboard typecheck
+pnpm --filter store-dashboard test       # Vitest
 ```
 
-### `apps/super_admin_dashboard`
+### `apps/platform-dashboard`
 
 ```bash
-pnpm --filter super_admin_dash dev        # refine dev on http://localhost:5173
-pnpm --filter super_admin_dash build
-pnpm --filter super_admin_dash lint
-pnpm --filter super_admin_dash typecheck
+pnpm --filter platform-dashboard dev        # refine dev on http://localhost:5173
+pnpm --filter platform-dashboard build
+pnpm --filter platform-dashboard lint
+pnpm --filter platform-dashboard typecheck
 ```
 
 There is no `test` task for the super admin console yet.
 
-### `apps/tenant_store`
+### `apps/store-frontend`
 
 ```bash
-pnpm --filter tenant_store dev        # next dev on http://localhost:3000
-pnpm --filter tenant_store build      # next build --turbopack
-pnpm --filter tenant_store start      # next start on port 3000
-pnpm --filter tenant_store lint
-pnpm --filter tenant_store typecheck
+pnpm --filter store-frontend dev        # next dev on http://localhost:3000
+pnpm --filter store-frontend build      # next build
+pnpm --filter store-frontend start      # next start on port 3000
+pnpm --filter store-frontend lint
+pnpm --filter store-frontend typecheck
 ```
 
 The storefront is tenant-scoped by subdomain: browse `http://<tenant-slug>.localhost:3000`. The
 bare `http://localhost:3000` renders a neutral "store not found" page. Copy
-`apps/tenant_store/.env.example` to `.env` and set `R2_PUBLIC_URL` so product images load.
+`apps/store-frontend/.env.example` to `.env` and set `R2_PUBLIC_URL` so product images load.
 There is no `test` task.
 
 ## Database
@@ -136,9 +136,9 @@ Compose reads the DB-related variables from the root `.env` (see `.env.example`)
 Per-app `.env` files stay per-app and are gitignored; only `.env.example` is committed.
 
 - `apps/api/.env` — full API config (Joi-validated at boot).
-- `apps/store_owner_dashboard/.env` — `VITE_API_URL`.
-- `apps/super_admin_dashboard/.env` — `VITE_API_URL`.
-- `apps/tenant_store/.env` — `API_URL`, `APP_ROOT_DOMAIN`, `R2_PUBLIC_URL`, optional `NEXT_PUBLIC_*`.
+- `apps/store-dashboard/.env` — `VITE_API_URL`.
+- `apps/platform-dashboard/.env` — `VITE_API_URL`.
+- `apps/store-frontend/.env` — `API_URL`, `APP_ROOT_DOMAIN`, `R2_PUBLIC_URL`, optional `NEXT_PUBLIC_*`.
 - root `.env` — API container + Redis Compose values.
 
 ## Docker
@@ -159,9 +159,9 @@ host.
 The three frontends are not containerized. Run them from source instead:
 
 ```bash
-pnpm --filter tenant_dash dev
-pnpm --filter super_admin_dash dev
-pnpm --filter tenant_store dev
+pnpm --filter store-dashboard dev
+pnpm --filter platform-dashboard dev
+pnpm --filter store-frontend dev
 ```
 
 There are no per-app `Dockerfile`s and no `Dockerfile.dev`.
@@ -171,5 +171,5 @@ There are no per-app `Dockerfile`s and no `Dockerfile.dev`.
 The original repositories are frozen archives — do not edit them further:
 
 - `C:\works\saas_store` → `apps/api` (git history imported; `main` and the `pre-cleanup` tag preserved)
-- `C:\works\dash\tenant_dash` → `apps/store_owner_dashboard` (git history imported)
-- `C:\works\dash\super_admin_dash` → `apps/super_admin_dashboard` (source repo had zero commits; imported as a plain copy)
+- `C:\works\dash\tenant_dash` → `apps/store-dashboard` (git history imported)
+- `C:\works\dash\super_admin_dash` → `apps/platform-dashboard` (source repo had zero commits; imported as a plain copy)

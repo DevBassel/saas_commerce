@@ -3,39 +3,38 @@
 Schema-per-tenant multi-tenant commerce API. NestJS 10 + TypeORM 0.3 + PostgreSQL 16.
 Package manager: pnpm (single workspace; run installs from the repository root).
 
-This file is the authoritative architecture reference for the API. The root `AGENTS.md` covers
-cross-app contracts; the frontends' own `AGENTS.md` files describe their clients.
+This guide covers the API. The [workspace guide](../../AGENTS.md) lists its frontend clients
+and the contracts they share.
 
 ## Commands
 
 Run from the repository root with a filter, or from `apps/api` directly.
 
 - `pnpm --filter saas_store_api dev` — watch mode (`nest start --watch`; alias `start:dev`).
-  Needs an external PostgreSQL 16 instance and Redis (`docker compose up -d redis` from the
-  repository root) plus a real `apps/api/.env`.
+  Needs external PostgreSQL, Redis (`docker compose -f apps/docker-compose.yml up -d redis`
+  from the repository root), and a configured `apps/api/.env`.
 - `pnpm --filter saas_store_api build` — `nest build`.
 - `pnpm --filter saas_store_api start:prod` — `node dist/main`.
 - `pnpm --filter saas_store_api lint` — `eslint "{src,apps,libs,test}/**/*.ts" --fix`.
 - `pnpm --filter saas_store_api typecheck` — `tsc --noEmit`.
 - `pnpm --filter saas_store_api test` — Jest unit specs (`src/**/*.spec.ts`, config inline in
   `package.json`; `moduleNameMapper` maps `src/*`, coverage excludes DTOs/modules/enums/entities).
-- `pnpm --filter saas_store_api test:e2e` — Jest config `test/jest-e2e.json`.
+- `pnpm --filter saas_store_api test:integration` runs integration specs excluded from `test`;
+  the live Redis suite skips when `REDIS_URL` is unset.
+- `pnpm --filter saas_store_api test:e2e` boots `AppModule` using `test/jest-e2e.json`.
+- `pnpm --filter saas_store_api migration:run` applies platform migrations, then migrations for
+  registered tenants. Run it before first boot. For deployment, run a single migration job before
+  starting replicas; see the [migration runbook](src/database/MIGRATIONS.md).
 
-Manual integration scripts (boot the app; need `.env` + live Postgres):
+Manual integration checks need a configured development database. From the repository root:
 
 ```bash
-npx ts-node -r tsconfig-paths/register test/verify-tenant-provision.ts
-npx ts-node -r tsconfig-paths/register test/verify-tenant-guard.ts
-npx ts-node -r tsconfig-paths/register test/verify-tenant-lifecycle.ts
-npx ts-node -r tsconfig-paths/register test/verify-register-store-guard.ts
-npx ts-node -r tsconfig-paths/register test/reset-dev-db.ts   # drops tenant_* schemas, truncates public auth tables
-npx ts-node -r tsconfig-paths/register test/seed-load-test.ts  # seeds >=10 tenants for the k6 load tests (load-tests/k6)
+pnpm --filter saas_store_api exec ts-node -r tsconfig-paths/register test/verify-tenant-provision.ts
 ```
 
-`verify-tenant-provision.ts` confirms the tenant `User` table is named `user` (singular).
-`seed-load-test.ts` is idempotent, writes `load-tests/k6/data/dataset.json`, and is driven by
-`K6_TENANTS`/`K6_USERS_PER_TENANT`/`K6_PRODUCTS_PER_TENANT`/`K6_PASSWORD` (see
-`load-tests/k6/README.md`).
+Other checks in `test/` cover tenant guards, lifecycle, and store registration. Do not use
+`test/reset-dev-db.ts` as a verification step: it drops tenant schemas and truncates public tables.
+For load-test data, use `pnpm --filter saas_store_api seed:load`; `K6_DATA_FILE` sets the output path.
 
 ## Layout
 
@@ -50,26 +49,24 @@ npx ts-node -r tsconfig-paths/register test/seed-load-test.ts  # seeds >=10 tena
   ThrottlerGuard**. `TenantMiddleware` is applied to `*`.
 - `src/core.module.ts` — global `ConfigModule` (Joi `EnvSchema`, typed env load), global
   `JwtModule` (access secret/expiry), `ThrottlerModule`, `CacheModule`, pino logger, R2 module,
-  and the public-schema TypeORM DataSource.
-  `PUBLIC_ENTITIES = [Tenant, User, Role, Permission, CurrencyChangeRequest, SubscriptionPlan,
-  SubscriptionPlanLimit, SubscriptionPlanFeature, Subscription, SubscriptionPayment,
-  SubscriptionRefund, TenantUsageCounter, StripeWebhookEvent]`.
-- `src/common/` — `config/` (env schema, typed groups, `cors.util.ts`, `data-source.factory.ts`),
+  and `DatabaseModule`. `src/database/Database.module.ts` configures the public DataSource using
+  `PLATFORM_ENTITIES` from `src/database/platform-entities.ts`.
+- `src/common/` — `config/` (env schema, typed groups, `cors.util.ts`),
   `logger/` (pino to rotating file, TypeORM daily logger), `storage/` (`R2Service` on
   `@aws-sdk/client-s3`), `health/` (`GET health`), `cache/`, `http/` (route templates),
   `db/` (`money-column`, `unique-retry`), `constants/` (`RoleKey` + `ROLE_RANK`, `PermissionKey`
   union, `currency.enum`).
 - `src/modules/` — `auth`, `users`, `rbac`, `tenants`, `platform`, `products`, `categories`, `cart`,
   `orders`, `coupons`, `payments`, `addresses`, `dashboard`, `currency-requests`, `storefront`,
-  `subscriptions`.
+  `subscriptions`, `email`, `email-otp`, `seeding`.
 
-Most modules contain a `workflow.md` mermaid diagram; treat those as the authoritative flow docs for
-that module. The root `workflow.md` documents the full request pipeline.
+Most modules contain a `workflow.md` diagram. The [API workflow](workflow.md) documents the
+request pipeline; check the current module and controller when changing behavior.
 
 ## Embedded platform dashboard (`/platform`)
 
-The production build of `apps/super_admin_dashboard` is served by the API at `/platform`, outside
-the `/api/v1` global prefix. This does not change any API route, guard, or tenant resolution.
+The API serves the embedded [platform-dashboard](../platform-dashboard/AGENTS.md) at `/platform`,
+outside the API prefix (`/api/v1` by default). This does not change tenant resolution or API guards.
 
 - Build output lives in `apps/api/static` (gitignored). `nest build` clears only `dist`, so it does
   not delete the dashboard output.
@@ -87,9 +84,10 @@ the `/api/v1` global prefix. This does not change any API route, guard, or tenan
   files and dotfiles return 404 instead of the SPA shell.
 - `/platform` is not tenant-scoped: `TenantMiddleware` only acts on `/api/v1` paths, so it leaves
   static requests untouched. Swagger and every controller stay under `/api/v1`.
-- Rebuild the dashboard with `pnpm --filter super_admin_dash build`; it emits `base: '/platform/'`
-  and its `BrowserRouter` basename follows `import.meta.env.BASE_URL`. The Compose image always uses
-  this embedded build; `BUILD_STANDALONE=true` is only for a standalone `dist` with root base.
+- Before building the API image, run `pnpm --filter platform-dashboard build` with
+  `BUILD_STANDALONE` unset. It writes the `/platform/` bundle to `apps/api/static`. The
+  [Dockerfile](Dockerfile) copies that directory; it does not build the dashboard. Setting
+  `BUILD_STANDALONE=true` produces a separate `dist` with root base, not an API bundle.
 
 ## Multi-tenancy
 
@@ -97,8 +95,8 @@ the `/api/v1` global prefix. This does not change any API route, guard, or tenan
   `SUPER_ADMIN` role. The platform user table is named `user` (singular), not `users`.
 - **Tenant schema `tenant_<slug>`**: isolated `user`, `roles`, `permissions`, `user_permissions`,
   `products`, `product_images`, `categories`, `carts`, `cart_items`, `orders`, `order_items`,
-  `payments`, `order_refunds`, `addresses`, `coupons`, `coupon_redemptions`. The same email may exist
-  across tenants.
+  `payments`, `order_refunds`, `addresses`, `coupons`, `coupon_redemptions`, `otp_challenges`.
+  The same email may exist across tenants.
 - **Resolution** (`TenantResolutionService`, shared by middleware and guard): `x-tenant-id` →
   `x-tenant-slug` → subdomain of `Host` minus `APP_ROOT_DOMAIN`.
 - **TenantMiddleware** acts only on API paths (`/api/v1`, `/api/v1/**`, `/api/v1-json*`). On a hit it
@@ -108,8 +106,7 @@ the `/api/v1` global prefix. This does not change any API route, guard, or tenan
   identifier that does not resolve → 404. Inactive tenant → 403 (`tenant-policy.ts`).
 - **TenantManagerService** owns one DataSource per schema in an LRU cache (cap 100, in-flight
   dedupe, move-to-front on hit, destroy on eviction/module destroy). Options:
-  `entities: TENANT_ENTITIES`, `poolSize: TENANT_POOL_SIZE`,
-  `synchronize = DB_SYNCHRONIZE && (NODE_ENV !== 'production' || DB_SYNCHRONIZE_TENANTS)`.
+  `entities: TENANT_ENTITIES`, `poolSize: TENANT_POOL_SIZE`, `synchronize: false`, `migrationsRun: false`.
   `getRepository(entity, tenant)` takes an explicit `TenantRef` and returns a `Promise<Repository>`;
   it does not read AsyncLocalStorage itself. The throw-when-no-context behavior lives in
   `tenant-scope.ts` (`requireTenantContext` → 403).
@@ -117,8 +114,8 @@ the `/api/v1` global prefix. This does not change any API route, guard, or tenan
   and other public-schema work uses `@InjectRepository` on the public DataSource; `UsersService`
   exposes `findOnePublic` / `updateSessionPublic` for that path.
 
-Never add a tenant entity to `PUBLIC_ENTITIES` in `src/core.module.ts`. Add it to
-`src/modules/tenants/utils/tenant-entities.ts`.
+Register tenant-only entities in `src/modules/tenants/utils/tenant-entities.ts`, not in
+`src/database/platform-entities.ts`. Include a migration in the matching track under `src/database/migrations/`.
 
 ## Auth, JWT, RBAC
 
@@ -154,8 +151,8 @@ Never add a tenant entity to `PUBLIC_ENTITIES` in `src/core.module.ts`. Add it t
   (`EmailOtpService`); `src/modules/email/` is the delivery seam (`EmailService` over an
   `EMAIL_TRANSPORT` factory: `smtp` via `nodemailer`, `log` for dev, `memory` for tests). Provider is
   selected by `EMAIL_PROVIDER`; the `log` transport never writes the code.
-- `OtpChallenge` (`otp_challenges`) is a **tenant** entity (add to `TENANT_ENTITIES`, never
-  `PUBLIC_ENTITIES`). At most one active row per `(userId, purpose)` via a partial unique index
+- `OtpChallenge` (`otp_challenges`) is a **tenant** entity in `TENANT_ENTITIES`, not
+  `PLATFORM_ENTITIES`. At most one active row per `(userId, purpose)` via a partial unique index
   (`WHERE "consumedAt" IS NULL`). `codeHash = hex(HMAC-SHA256(OTP_HASH_SECRET, "<id>:<code>"))`,
   compared with `timingSafeEqual`; the challenge id is generated in-app so it can be part of the
   HMAC. Resend replaces the prior challenge; verify locks the latest row (`pessimistic_write`) and
@@ -165,8 +162,8 @@ Never add a tenant entity to `PUBLIC_ENTITIES` in `src/core.module.ts`. Add it t
   `POST /auth/email-otp/verify`, `POST /auth/password-reset/confirm`. `POST /auth/register` also
   dispatches an `EMAIL_VERIFICATION` OTP. Errors use `{ code, message }`: `OTP_INVALID`,
   `OTP_EXPIRED`, `OTP_ALREADY_USED`, `OTP_TOO_MANY_ATTEMPTS`, `OTP_PURPOSE_REQUIRES_CONFIRM`.
-- Platform (`SUPER_ADMIN`) OTP is out of scope; this is tenant-schema only. Production schema
-  changes use the idempotent `test/migrate-otp-challenges.ts`; dev/staging rely on `synchronize`.
+- Platform (`SUPER_ADMIN`) OTP is out of scope. The initial tenant migration creates the OTP table
+  and indexes; development and production use the same migration track.
 
 ## Data model
 
@@ -564,18 +561,18 @@ Access config through `ConfigService<IENV>` typed groups and `getOrThrow<IX>('gr
 ## Tests
 
 - Unit specs use the inline Jest config in `package.json` (`rootDir: src`,
-  `testRegex .*\.spec\.ts$`, `ts-jest`). There are ~58 spec files.
+  `testRegex .*\.spec\.ts$`, `ts-jest`). The `test` script excludes `integration` paths.
 - E2E: `test/jest-e2e.json` with `test/app.e2e-spec.ts` (login/platform empty body → 400;
   `users/profile` without tenant headers → 400).
-- `test/verify-*.ts` and `test/reset-dev-db.ts` boot the app against a live database; they are manual.
+- `test/verify-*.ts` are manual checks against a live database, not part of the unit suite.
 
 ## Conventions and quirks
 
 - Validate DTOs with class-validator; the global pipe rejects unknown body fields.
 - Use `TenantManagerService.getRepository(entity, tenant)` for tenant data and `@InjectRepository`
   (public DataSource) for public data.
-- `DB_SYNCHRONIZE_TENANTS` (default `false`) is a development compatibility option. Production runs
-  platform and tenant TypeORM migrations; new tenant provisioning runs tenant migrations before seeding.
+- `DB_SYNCHRONIZE` and `DB_SYNCHRONIZE_TENANTS` cannot be enabled in any environment. API startup
+  does not run migrations. New tenant provisioning applies tenant migrations before seeding.
 - `src/...` imports resolve through `tsconfig.json` `baseUrl` (no `paths`) and Jest's
   `moduleNameMapper`. `strict` is off; `strictNullChecks` on, `noImplicitAny` off.
 - ESLint is flat config (`eslint.config.mjs`) with prettier; `lint` auto-fixes, so it mutates files.
