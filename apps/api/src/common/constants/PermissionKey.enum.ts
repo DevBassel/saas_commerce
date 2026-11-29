@@ -8,6 +8,7 @@ import { CouponPermissionKey } from 'src/modules/coupons/constants/coupon-permis
 import { PaymentPermissionKey } from 'src/modules/payments/constants/payments-permissions.enum';
 import { AddressPermissionKey } from 'src/modules/addresses/constants/address-permissions.enum';
 import { SubscriptionPermissionKey } from 'src/modules/subscriptions/constants/subscription-permissions.enum';
+import { HeroSlidePermissionKey } from 'src/modules/storefront/constants/hero-slide-permissions.enum';
 
 export type PermissionKey =
   | UserPermissionKey
@@ -19,4 +20,5 @@ export type PermissionKey =
   | CouponPermissionKey
   | PaymentPermissionKey
   | AddressPermissionKey
-  | SubscriptionPermissionKey;
+  | SubscriptionPermissionKey
+  | HeroSlidePermissionKey;

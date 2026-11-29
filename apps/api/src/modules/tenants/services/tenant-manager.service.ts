@@ -58,6 +58,19 @@ export class TenantManagerService implements OnModuleDestroy {
     );
   }
 
+  async withMaintenanceDataSource<T>(
+    tenant: TenantRef,
+    work: (source: DataSource) => Promise<T>,
+  ): Promise<T> {
+    // A sweep across all tenants must not fill the LRU and evict live request pools.
+    const source = await this.createDataSource(tenant, 1).initialize();
+    try {
+      return await work(source);
+    } finally {
+      await source.destroy();
+    }
+  }
+
   async release(tenant: TenantRef): Promise<void> {
     const key = tenant.schemaName;
     const ds = this.cache.get(key);

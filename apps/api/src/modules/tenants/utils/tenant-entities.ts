@@ -15,6 +15,8 @@ import { Coupon } from '../../coupons/entities/coupon.entity';
 import { CouponRedemption } from '../../coupons/entities/coupon-redemption.entity';
 import { OtpChallenge } from '../../email-otp/entities/otp-challenge.entity';
 import { OrderRefund } from '../../payments/entities/order-refund.entity';
+import { HeroSlide } from '../../storefront/entities/hero-slide.entity';
+import { HeroSlideImageCleanup } from '../../storefront/entities/hero-slide-image-cleanup.entity';
 
 export const TENANT_ENTITIES: PostgresConnectionOptions['entities'] = [
   User,
@@ -33,4 +35,6 @@ export const TENANT_ENTITIES: PostgresConnectionOptions['entities'] = [
   CouponRedemption,
   OtpChallenge,
   OrderRefund,
+  HeroSlide,
+  HeroSlideImageCleanup,
 ];

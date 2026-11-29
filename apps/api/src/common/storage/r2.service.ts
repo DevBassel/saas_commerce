@@ -1,5 +1,10 @@
 import { randomUUID } from 'crypto';
-import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   DeleteObjectsCommand,
@@ -43,8 +48,12 @@ export class R2Service implements OnModuleDestroy {
     key: string,
     body: Buffer,
     contentType: string,
+    mode?: 'hero-slide',
   ): Promise<R2Upload> {
     if (!body?.length) {
+      if (mode === 'hero-slide') {
+        throw new BadRequestException('Image cannot be empty');
+      }
       throw new Error('Cannot upload an empty file');
     }
 
@@ -52,6 +61,7 @@ export class R2Service implements OnModuleDestroy {
       key,
       body,
       contentType,
+      mode,
     );
 
     const finalKey = this.replaceExtension(key, optimized.extension);
@@ -142,9 +152,17 @@ export class R2Service implements OnModuleDestroy {
     return `${this.config.publicUrl}/${key}`;
   }
 
-  buildObjectKey(schemaName: string, folder: string, filename: string): string {
+  buildObjectKey(
+    schemaName: string,
+    folder: string | readonly string[],
+    filename: string,
+  ): string {
     const tenant = this.sanitizeKeySegment(schemaName);
-    const dir = this.sanitizeKeySegment(folder);
+    const segments = typeof folder === 'string' ? [folder] : folder;
+    if (!segments.length) throw new Error('Invalid object key segment');
+    const dir = segments
+      .map((segment) => this.sanitizeKeySegment(segment))
+      .join('/');
     const ext = this.sanitizeExtension(filename);
 
     return `tenants/${tenant}/${dir}/${randomUUID()}.${ext}`;

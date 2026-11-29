@@ -95,7 +95,8 @@ outside the API prefix (`/api/v1` by default). This does not change tenant resol
   `SUPER_ADMIN` role. The platform user table is named `user` (singular), not `users`.
 - **Tenant schema `tenant_<slug>`**: isolated `user`, `roles`, `permissions`, `user_permissions`,
   `products`, `product_images`, `categories`, `carts`, `cart_items`, `orders`, `order_items`,
-  `payments`, `order_refunds`, `addresses`, `coupons`, `coupon_redemptions`, `otp_challenges`.
+  `payments`, `order_refunds`, `addresses`, `coupons`, `coupon_redemptions`, `otp_challenges`,
+  `hero_slides`, `hero_slide_image_cleanup`.
   The same email may exist across tenants.
 - **Resolution** (`TenantResolutionService`, shared by middleware and guard): `x-tenant-id` →
   `x-tenant-slug` → subdomain of `Host` minus `APP_ROOT_DOMAIN`.
@@ -238,7 +239,7 @@ rows. There is no `seeder_runs` tracking table and no migration: seeders are saf
   the default platform seeders, then the default tenant seeders for every ACTIVE tenant. A platform
   failure (notably a missing bootstrap super admin) throws and the API refuses to boot; per-tenant
   failures are logged and do not fail boot. It returns immediately when `SEED_CLI === 'true'`.
-- **Platform seeders** (public schema): `permissions` (upsert all 45 `SEED_PERMISSIONS`), `roles`
+- **Platform seeders** (public schema): `permissions` (upsert all 47 `SEED_PERMISSIONS`), `roles`
   (`SUPER_ADMIN`), `super-admin` (bootstrap user from `BOOTSTRAP_SUPER_ADMIN_*`), `subscription-plans`
   (`free`, `starter`, `growth`, `pro`, `enterprise` from
   `subscriptions/constants/subscription-plan-seeds.ts`), `subscription-backfill` (assign `free` to
@@ -288,7 +289,10 @@ rows. There is no `seeder_runs` tracking table and no migration: seeders are saf
   display-only `schemaCapacityBytes` from `TENANT_DB_CAPACITY_BYTES` (`TenantService` exposes it via
   `getSchemaCapacityBytes`). A size query failure logs a warning and reports `0`, so the endpoints
   keep rendering. It is display-only: quota enforcement still uses `storageUsedBytes` (R2
-  product-image bytes), and the two values measure different things.
+  bytes for attached product and hero images), and the two values measure different things.
+- Hero uploads use the existing optimizer in strict static WebP mode and store keys under
+  `tenants/{schema}/storefront/hero-slides/{slideId}/`. The tenant transaction also adjusts the
+  platform quota. Detached keys and uncertain uploads remain recoverable in the tenant's cleanup table.
 
 ## Payments
 
@@ -476,6 +480,9 @@ Connect destination-charge flow.
 
 ## Storefront and catalog endpoints
 
+- `GET /storefront/hero-slides` reads active slides directly from the tenant database without caching. Management at `/store/hero-slides`
+  requires `hero-slides:read` or `hero-slides:manage`. See the [hero slide workflow](src/modules/storefront/workflow.md#hero-slide-management)
+  for upload fields, validation, response shapes, and rollout.
 - `GET /store/info` is `@Public` and returns `{ name, slug, currency }` for the resolved tenant.
 - `GET /store/categories` is `@Public`, tenant-scoped, and returns the active categories of the
   resolved tenant as `{ id, name }[]`, ordered by name then id. It is served by
@@ -491,7 +498,7 @@ Connect destination-charge flow.
 ## Caching
 
 Server-side, opt-in caching backed by Redis (the only cache store); no browser cache or queue.
-The only in-process background worker reconciles subscription lifecycle timestamps. `REDIS_URL` is required at boot. The existing global `ThrottlerGuard` remains
+In-process workers reconcile subscription lifecycle timestamps and retry detached hero image cleanup. `REDIS_URL` is required at boot. The existing global `ThrottlerGuard` remains
 unchanged and applies to every request, including cache hits.
 
 - `src/common/cache/` — `redis-cache.store.ts` implements `CacheStore` over ioredis with a namespace

@@ -6,7 +6,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, QueryRunner, Repository } from 'typeorm';
 import { Tenant } from './entities/tenant.entity';
 import { CreateTenantDto } from './dto/create-tenant.dto';
 import { buildSchemaName } from './utils/tenant.utils';
@@ -44,6 +44,14 @@ export class TenantService {
 
   findAll(): Promise<Tenant[]> {
     return this.tenantRepo.find({ order: { createdAt: 'DESC' } });
+  }
+
+  findProvisionedSchemas(): Promise<Array<Pick<Tenant, 'schemaName'>>> {
+    return this.tenantRepo.find({
+      select: { schemaName: true },
+      where: { provisioningState: TenantProvisioningState.ACTIVE },
+      order: { id: 'ASC' },
+    });
   }
 
   async getSchemaSizes(schemas: string[]): Promise<Map<string, number>> {
@@ -403,17 +411,27 @@ export class TenantService {
   async adjustStorageUsedBytes(
     schemaName: string,
     deltaBytes: number,
+    tenantTransaction?: QueryRunner,
   ): Promise<number> {
     if (!Number.isSafeInteger(deltaBytes) || deltaBytes === 0)
       throw new BadRequestException(
         'deltaBytes must be a non-zero safe integer',
       );
 
-    return this.tenantRepo.manager.transaction(async (manager) => {
-      const tenant = await manager.findOne(Tenant, {
-        where: { schemaName },
-        lock: { mode: 'pessimistic_write' },
-      });
+    const adjust = async (runner: QueryRunner) => {
+      // Keep the registry's metadata and the caller's transaction. Constructing a
+      // second EntityManager on this runner would replace its tenant repositories.
+      const registry = () =>
+        this.tenantRepo.createQueryBuilder('tenant', runner);
+      const tenant = await registry()
+        .select([
+          'tenant.id',
+          'tenant.storageUsedBytes',
+          'tenant.storageCapacityBytes',
+        ])
+        .where({ schemaName })
+        .setLock('pessimistic_write')
+        .getOne();
 
       if (!tenant)
         throw new NotFoundException(
@@ -427,17 +445,37 @@ export class TenantService {
           `Storage usage clamped to 0 for schema "${schemaName}" (delta ${deltaBytes})`,
         );
         nextUsedBytes = 0n;
-      } else if (nextUsedBytes > BigInt(tenant.storageCapacityBytes)) {
+      } else if (
+        deltaBytes > 0 &&
+        nextUsedBytes > BigInt(tenant.storageCapacityBytes)
+      ) {
         throw new BadRequestException('Storage capacity exceeded');
       }
 
-      await manager.update(
-        Tenant,
-        { id: tenant.id },
-        { storageUsedBytes: nextUsedBytes },
-      );
+      await registry()
+        .update(Tenant)
+        .set({ storageUsedBytes: nextUsedBytes })
+        .where({ id: tenant.id })
+        .execute();
 
       return Number(nextUsedBytes);
-    });
+    };
+
+    if (!tenantTransaction) {
+      return this.tenantRepo.manager.transaction((manager) =>
+        adjust(manager.queryRunner!),
+      );
+    }
+    const options = tenantTransaction.connection.options;
+    if (
+      !tenantTransaction.isTransactionActive ||
+      !('schema' in options) ||
+      options.schema !== schemaName
+    ) {
+      throw new Error(
+        'Storage accounting requires the matching tenant transaction',
+      );
+    }
+    return adjust(tenantTransaction);
   }
 }

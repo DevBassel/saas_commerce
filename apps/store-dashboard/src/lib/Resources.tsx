@@ -1,4 +1,5 @@
 import { ResourceProps } from "@refinedev/core";
+import { HERO_SLIDES_RESOURCE } from "@/api/hero-slides.api";
 import {
   LayoutDashboardIcon,
   PackageIcon,
@@ -12,6 +13,7 @@ import {
   StoreIcon,
   BadgePercentIcon,
   CrownIcon,
+  ImagesIcon,
 } from "lucide-react";
 
 export const Resources: ResourceProps[] = [
@@ -118,6 +120,15 @@ export const Resources: ResourceProps[] = [
     meta: {
       label: "Coupons",
       icon: <BadgePercentIcon />,
+      parent: "marketing",
+    },
+  },
+  {
+    name: HERO_SLIDES_RESOURCE,
+    list: "/storefront/hero-slides",
+    meta: {
+      label: "Hero Slides",
+      icon: <ImagesIcon />,
       parent: "marketing",
     },
   },

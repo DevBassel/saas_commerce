@@ -5,7 +5,7 @@ This API has two independent migration tracks:
 - Platform migrations run in the `public` schema and record history in `public.platform_migrations`.
 - Tenant migrations run independently in every registered `tenant_<slug>` schema and record history in that schema's `tenant_migrations` table.
 
-Application startup never runs migrations. `synchronize` and `migrationsRun` are always disabled. Run migrations once as a deployment job before starting or updating API replicas.
+Application startup never runs migrations. `synchronize` and `migrationsRun` are always disabled. Run migrations once as a deployment job; for changes that remove objects used by older replicas, follow the release-specific ordering below.
 
 ## Prerequisites
 
@@ -53,6 +53,14 @@ pnpm --filter saas_store_api start:prod
 ```
 
 Do not add migration execution to Nest bootstrap or to every replica's startup command. The migration runner uses PostgreSQL advisory locks, but deployment orchestration should still have one migration owner.
+
+### Hero Slide Feed Removal
+
+`AddHeroSlides1795903000000` remains in tenant history. Its follow-up, `RemoveHeroSlideFeed1795908600000`, removes only the revision trigger on `hero_slides`, its function, and the `hero_slide_feed` table. Fresh and upgraded tenants keep `hero_slides` and `hero_slide_image_cleanup`, including attached image metadata and pending cleanup work.
+
+**Deploy:** Drain every API replica that uses the feed and let its in-flight requests finish before running the follow-up. The feed-independent API can serve tenants that already have `AddHeroSlides` while the old schema remains; old replicas cannot serve contracted schemas. During a mixed rollout, hold the migration job and pause tenant provisioning or reactivation that could apply pending migrations. Once old replicas are drained, run the single migration job and resume provisioning.
+
+**Revert:** Pause provisioning and migration jobs. Using the release that contains the follow-up, revert **only** `RemoveHeroSlideFeed1795908600000` on every tenant where it ran, before starting any feed-dependent API replicas. Its `down` creates a singleton with a fresh UUID and restores the trigger that changes the revision on slide writes. Do not revert `AddHeroSlides`; neither slides nor pending cleanup need to be removed.
 
 ## Tenant Migrations
 
@@ -125,7 +133,7 @@ Do not move a tenant entity into the platform registry. Platform entities are ex
 
 ## Verification
 
-The verification script creates isolated temporary schemas, runs the platform baseline and two independent tenant baselines, checks entity/schema parity, verifies tenant isolation, reruns migrations to prove idempotency, and removes only the schemas it created.
+The verification script creates isolated temporary schemas, checks platform and tenant table inventories and entity/schema parity, verifies tenant isolation, and reruns migrations to prove idempotency. It checks that an existing slide and pending image cleanup survive feed removal, rollback (with a fresh, working revision), and reapplication. The original hero migration must still refuse rollback while either data table is populated. The script removes only schemas created by the current run.
 
 ```powershell
 pnpm --filter saas_store_api migration:verify
@@ -135,7 +143,7 @@ pnpm --filter saas_store_api build
 Expected final verification message:
 
 ```text
-Verified platform baseline, two isolated tenant baselines, schema parity, and idempotent reruns
+Verified platform and tenant schema parity, tenant isolation, guarded hero slide rollback, data preservation across feed removal/rollback/reapply, and idempotent reruns
 ```
 
 ## Existing Databases

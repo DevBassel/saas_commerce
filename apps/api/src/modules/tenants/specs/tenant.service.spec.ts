@@ -22,6 +22,7 @@ import { TenantProvisioningState } from '../enums/tenant-provisioning-state.enum
 
 const buildMocks = () => {
   const manager = {
+    queryRunner: { isTransactionActive: true },
     findOne: jest.fn(),
     update: jest.fn(),
     save: jest.fn((_entity: unknown, data: unknown) => Promise.resolve(data)),
@@ -29,7 +30,17 @@ const buildMocks = () => {
   const transaction = jest.fn((callback: (m: unknown) => unknown) =>
     callback(manager),
   );
+  const quotaQuery = {
+    select: jest.fn().mockReturnThis(),
+    where: jest.fn().mockReturnThis(),
+    setLock: jest.fn().mockReturnThis(),
+    getOne: manager.findOne,
+    update: jest.fn().mockReturnThis(),
+    set: jest.fn().mockReturnThis(),
+    execute: manager.update,
+  };
   const tenantRepoMocks = {
+    createQueryBuilder: jest.fn(() => quotaQuery),
     findOneBy: jest.fn(),
     update: jest.fn(),
     save: jest.fn((data: unknown) => data),
@@ -118,6 +129,7 @@ const buildMocks = () => {
     service,
     tenantRepo,
     tenantRepoMocks,
+    quotaQuery,
     manager,
     transaction,
     tenantManagerMocks,
@@ -156,39 +168,58 @@ describe('TenantService.adjustStorageUsedBytes', () => {
   });
 
   it('applies a signed delta under a row lock and returns the new usage', async () => {
-    const { service, manager, transaction } = buildMocks();
+    const { service, manager, transaction, quotaQuery, tenantRepoMocks } =
+      buildMocks();
     manager.findOne.mockResolvedValue(tenantRow());
     manager.update.mockResolvedValue({ affected: 1 });
 
     const result = await service.adjustStorageUsedBytes('tenant_test', 50);
 
     expect(transaction).toHaveBeenCalledTimes(1);
-    expect(manager.findOne).toHaveBeenCalledWith(Tenant, {
-      where: { schemaName: 'tenant_test' },
-      lock: { mode: 'pessimistic_write' },
-    });
-    expect(manager.update).toHaveBeenCalledTimes(1);
-    expect(manager.update).toHaveBeenCalledWith(
-      Tenant,
-      { id: 1 },
-      { storageUsedBytes: 150n },
+    expect(tenantRepoMocks.createQueryBuilder).toHaveBeenCalledWith(
+      'tenant',
+      manager.queryRunner,
     );
+    expect(quotaQuery.where).toHaveBeenNthCalledWith(1, {
+      schemaName: 'tenant_test',
+    });
+    expect(quotaQuery.setLock).toHaveBeenCalledWith('pessimistic_write');
+    expect(manager.update).toHaveBeenCalledTimes(1);
+    expect(quotaQuery.where).toHaveBeenNthCalledWith(2, { id: 1 });
+    expect(quotaQuery.set).toHaveBeenCalledWith({ storageUsedBytes: 150n });
     expect(result).toBe(150);
   });
 
   it('decrements usage when given a negative delta', async () => {
-    const { service, manager } = buildMocks();
+    const { service, manager, quotaQuery } = buildMocks();
     manager.findOne.mockResolvedValue(tenantRow());
     manager.update.mockResolvedValue({ affected: 1 });
 
     const result = await service.adjustStorageUsedBytes('tenant_test', -40);
 
-    expect(manager.update).toHaveBeenCalledWith(
-      Tenant,
-      { id: 1 },
-      { storageUsedBytes: 60n },
-    );
+    expect(quotaQuery.set).toHaveBeenCalledWith({ storageUsedBytes: 60n });
     expect(result).toBe(60);
+  });
+
+  it('can release image bytes even while usage is above a downgraded limit', async () => {
+    const { service, manager } = buildMocks();
+    manager.findOne.mockResolvedValue(tenantRow({ storageCapacityBytes: 10n }));
+    await expect(
+      service.adjustStorageUsedBytes('tenant_test', -5),
+    ).resolves.toBe(95);
+  });
+
+  it('refuses to charge another tenant through a caller-owned transaction', async () => {
+    const { service, manager, transaction } = buildMocks();
+    const runner = {
+      isTransactionActive: true,
+      connection: { options: { schema: 'tenant_other' } },
+    } as QueryRunner;
+    await expect(
+      service.adjustStorageUsedBytes('tenant_test', 1, runner),
+    ).rejects.toThrow('matching tenant transaction');
+    expect(transaction).not.toHaveBeenCalled();
+    expect(manager.update).not.toHaveBeenCalled();
   });
 
   it('throws NotFoundException when the schema does not exist', async () => {
@@ -212,7 +243,7 @@ describe('TenantService.adjustStorageUsedBytes', () => {
   });
 
   it('clamps a negative delta below zero and warns', async () => {
-    const { service, manager } = buildMocks();
+    const { service, manager, quotaQuery } = buildMocks();
     manager.findOne.mockResolvedValue(tenantRow({ storageUsedBytes: 10n }));
     manager.update.mockResolvedValue({ affected: 1 });
     const warnSpy = jest
@@ -221,11 +252,7 @@ describe('TenantService.adjustStorageUsedBytes', () => {
 
     const result = await service.adjustStorageUsedBytes('tenant_test', -25);
 
-    expect(manager.update).toHaveBeenCalledWith(
-      Tenant,
-      { id: 1 },
-      { storageUsedBytes: 0n },
-    );
+    expect(quotaQuery.set).toHaveBeenCalledWith({ storageUsedBytes: 0n });
     expect(result).toBe(0);
     expect(warnSpy).toHaveBeenCalledTimes(1);
   });

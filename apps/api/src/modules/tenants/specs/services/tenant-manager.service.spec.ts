@@ -119,6 +119,20 @@ describe('TenantManagerService', () => {
     expect(DataSourceMock).toHaveBeenCalledTimes(2);
   });
 
+  it('closes a failed maintenance pool without touching the request pool', async () => {
+    const service = new TenantManagerService(makeConfig());
+    const tenant = { schemaName: 'tenant_a' };
+    const live = await service.getDataSource(tenant);
+    await expect(
+      service.withMaintenanceDataSource(tenant, () =>
+        Promise.reject(new Error('storage offline')),
+      ),
+    ).rejects.toThrow('storage offline');
+    expect(instances[1].destroy).toHaveBeenCalledTimes(1);
+    expect(instances[0].destroy).not.toHaveBeenCalled();
+    expect(await service.getDataSource(tenant)).toBe(live);
+  });
+
   it('evicts the oldest datasource once the cache reaches the cap', async () => {
     const service = new TenantManagerService(makeConfig());
 

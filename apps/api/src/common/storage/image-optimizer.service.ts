@@ -4,6 +4,11 @@ import sharp from 'sharp';
 const MAX_OUTPUT_BYTES = 500 * 1024;
 const MAX_INPUT_PIXELS = 40_000_000;
 const MIN_DIMENSION = 320;
+export const HERO_SLIDE_MIME_TYPES: ReadonlySet<string> = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+]);
 
 const QUALITY_LEVELS = [84, 78, 72, 66, 60];
 const SCALE_LEVELS = [1, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4];
@@ -51,8 +56,15 @@ export class R2ImageOptimizerService {
     key: string,
     body: Buffer,
     contentType: string,
+    mode?: 'hero-slide',
   ): Promise<OptimizedImage> {
-    if (!contentType.toLowerCase().startsWith('image/')) {
+    const heroSlide = mode === 'hero-slide';
+    if (heroSlide && !HERO_SLIDE_MIME_TYPES.has(contentType)) {
+      throw new BadRequestException(
+        'Hero slides require a JPEG, PNG, or WebP image',
+      );
+    }
+    if (!heroSlide && !contentType.toLowerCase().startsWith('image/')) {
       return {
         body,
         contentType,
@@ -75,30 +87,51 @@ export class R2ImageOptimizerService {
       if (!metadata.width || !metadata.height || !metadata.format)
         throw new BadRequestException('Invalid image dimensions');
 
-      // Preserve SVG because converting vector graphics to WebP
-      // can introduce unnecessary quality loss.
-      if (metadata.format === 'svg')
+      if (heroSlide) {
+        if (`image/${metadata.format}` !== contentType) {
+          throw new BadRequestException(
+            'Image content does not match the declared MIME type',
+          );
+        }
+        if (
+          !Number.isSafeInteger(metadata.width) ||
+          !Number.isSafeInteger(metadata.height) ||
+          metadata.width < 1 ||
+          metadata.height < 1 ||
+          metadata.width * metadata.height > MAX_INPUT_PIXELS
+        ) {
+          throw new BadRequestException('Invalid hero slide image dimensions');
+        }
+        if (
+          (metadata.pages ?? 1) !== 1 ||
+          (metadata.format === 'png' && this.isAnimatedPng(body))
+        ) {
+          throw new BadRequestException(
+            'Hero slides require a single-frame image',
+          );
+        }
+      } else if (metadata.format === 'svg') {
+        // Preserve vector graphics for callers that do not require a raster image.
         return {
           body,
           contentType: 'image/svg+xml',
           extension: 'svg',
           optimized: false,
         };
-
-      // Preserve animated files instead of converting only
-      // their first frame into a static WebP.
-      if ((metadata.pages ?? 1) > 1)
+      } else if ((metadata.pages ?? 1) > 1) {
+        // Preserve the animation instead of converting only its first frame.
         return {
           body,
           contentType,
           extension: this.getExtension(key),
           optimized: false,
         };
+      }
 
-      const preset = this.getPreset(key);
-
-      const originalWidth = metadata.width;
-      const originalHeight = metadata.height;
+      const preset = heroSlide ? this.presets.banner : this.getPreset(key);
+      const { width: originalWidth, height: originalHeight } = heroSlide
+        ? metadata.autoOrient
+        : metadata;
 
       const maxScale = Math.min(
         1,
@@ -164,6 +197,23 @@ export class R2ImageOptimizerService {
 
       throw new BadRequestException('Invalid or unsupported image file');
     }
+  }
+
+  private isAnimatedPng(body: Buffer): boolean {
+    // Sharp does not report APNG pages. The acTL frame count precedes the first IDAT.
+    for (let offset = 8; offset + 12 <= body.length;) {
+      const length = body.readUInt32BE(offset);
+      if (offset + 12 + length > body.length) {
+        throw new BadRequestException('Invalid PNG chunk length');
+      }
+      const type = body.toString('latin1', offset + 4, offset + 8);
+      if (type === 'IDAT') break;
+      if (type === 'acTL') {
+        return length !== 8 || body.readUInt32BE(offset + 8) !== 1;
+      }
+      offset += length + 12;
+    }
+    return false;
   }
 
   private getPreset(key: string): ImagePreset {

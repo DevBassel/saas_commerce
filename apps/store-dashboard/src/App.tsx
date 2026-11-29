@@ -36,6 +36,7 @@ import {
   CouponsShow,
 } from "./pages/coupons";
 import { OrdersList, OrdersShow } from "./pages/orders";
+import { HeroSlidesPage } from "./pages/hero-slides";
 import { StripePayments } from "./pages/settings/payments";
 import { StoreSettings } from "./pages/settings/store";
 import { SubscriptionSettings } from "./pages/settings/subscription";
@@ -135,6 +136,8 @@ function App() {
                       <Route index element={<OrdersList />} />
                       <Route path="show/:id" element={<OrdersShow />} />
                     </Route>
+
+                    <Route path="storefront/hero-slides" element={<HeroSlidesPage />} />
 
                     <Route path="users">
                       <Route index element={<UsersList />} />

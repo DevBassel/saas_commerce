@@ -139,6 +139,9 @@ is never used for routing or fetching here.
   `store:<slug>` tags. Keep the slug in the fetch URL as well as the header so each tenant has a
   distinct cache entry. Platform plans (`src/api/plansApi.ts`) use a separate `platform:plans`
   tag and a 300-second revalidation interval, with no tenant header.
+- The homepage hero reads `GET /storefront/hero-slides` through `src/api/heroSlidesApi.ts` once per
+  render. The API reads active slides directly from the tenant database; keep the Next request
+  uncached so a deactivated slide disappears on the next render. An empty feed hides only the hero.
 - API modules: `src/api/productsApi.ts`, `categoriesApi.ts`, `cartApi.ts`, `orderApi.ts`,
   `addressesApi.ts`, `paymentsApi.ts`, `couponsApi.ts`, `authApi.ts`, `otpApi.ts`.
 - The `/products` Server Component is the one public catalog path with a deliberate transport
@@ -228,8 +231,9 @@ subdomain, literal `false` = apex `?tenant=<slug>`), `NEXT_PUBLIC_STRIPE_PUBLISH
 `NEXT_STANDALONE` (build-time). Declared in `.env.example` but **unused in code**: `R2_PUBLIC_URL`.
 
 `next.config.ts` hardcodes `images.remotePatterns` for `images.unsplash.com`, `cdn.pixabay.com`, and
-an `r2.dev` host; there is no dynamic `R2_PUBLIC_URL` wiring, so a custom CDN host needs a code
-change.
+an `r2.dev` host. New hosts for Next-optimized images need a matching pattern. Hero backgrounds
+are already optimized WebPs and use `next/image` with `unoptimized`, so their R2 or custom CDN
+URLs are loaded directly without an additional pattern.
 
 `output: "standalone"` is enabled only when `NEXT_STANDALONE=1`; local `next build` skips it because
 tracing the pnpm store creates symlinks Windows dev machines reject. Never set `NEXT_STANDALONE=1`

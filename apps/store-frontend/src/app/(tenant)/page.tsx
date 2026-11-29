@@ -1,4 +1,4 @@
-import { HeroSection } from "@/components/home/HeroSection";
+import { HeroSection, HeroSkeleton } from "@/components/home/HeroSection";
 import {
   NewArrivalsSection,
   NewArrivalsSkeleton,
@@ -15,7 +15,10 @@ export default async function Home() {
 
   return (
     <div className="flex flex-col gap-12">
-      <HeroSection tenantParam={tenantParam} />
+      <h1 className="sr-only">Featured products and collections</h1>
+      <Suspense fallback={<HeroSkeleton />}>
+        <HeroSection tenantParam={tenantParam} />
+      </Suspense>
       <Suspense fallback={<NewArrivalsSkeleton tenantParam={tenantParam} />}>
         <NewArrivalsSection tenantParam={tenantParam} />
       </Suspense>
