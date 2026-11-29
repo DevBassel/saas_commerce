@@ -1,14 +1,19 @@
 import 'reflect-metadata';
+import { ConfigService } from '@nestjs/config';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { DataSource } from 'typeorm';
+import { IENV } from '../src/common/config/env.interface';
 import { buildDataSourceOptions } from '../src/database/data-source.factory';
-import { createDatabaseConfig } from '../src/database/database-config';
 import { buildPlatformDataSourceOptions } from '../src/database/data-source-options';
+import { RetireOtpChallenges1795914000000 } from '../src/database/migrations/tenant-contract/1795914000000-RetireOtpChallenges';
 import { InitialTenant1795099463316 } from '../src/database/migrations/tenant/1795099463316-InitialTenant';
 import { AddOrderRefund1795105096742 } from '../src/database/migrations/tenant/1795105096742-AddOrderRefund';
 import { AddProductImageSizes1795125000000 } from '../src/database/migrations/tenant/1795125000000-AddProductImageSizes';
 import { AddUserTokenVersion1795130000001 } from '../src/database/migrations/tenant/1795130000001-AddUserTokenVersion';
 import { AddHeroSlides1795903000000 } from '../src/database/migrations/tenant/1795903000000-AddHeroSlides';
+import { runTenantOtpContract } from '../src/database/tenant-otp-contract';
 import { TenantManagerService } from '../src/modules/tenants/services/tenant-manager.service';
 import { TenantMigrationService } from '../src/modules/tenants/services/tenant-migration.service';
 
@@ -17,7 +22,6 @@ const TENANT_SCHEMAS = [
   'tenant_migration_verify_a',
   'tenant_migration_verify_b',
 ] as const;
-const ALL_SCHEMAS = [PLATFORM_SCHEMA, ...TENANT_SCHEMAS];
 const throughAddHeroSlides = [
   InitialTenant1795099463316,
   AddOrderRefund1795105096742,
@@ -26,6 +30,7 @@ const throughAddHeroSlides = [
   AddHeroSlides1795903000000,
 ];
 const FEED_REMOVAL = 'RemoveHeroSlideFeed1795908600000';
+const OTP_RETIREMENT = RetireOtpChallenges1795914000000.name;
 
 const expectedPlatformTables = [
   'currency_change_requests',
@@ -58,7 +63,6 @@ const expectedTenantTables = [
   'order_items',
   'orders',
   'order_refunds',
-  'otp_challenges',
   'payments',
   'permissions',
   'product_images',
@@ -92,8 +96,14 @@ const assertNoSchemaDrift = async (dataSource: DataSource): Promise<void> => {
 const assertTenantInventory = async (
   tenant: DataSource,
   schemaName: string,
+  otpRetired = false,
 ): Promise<void> => {
-  assert.deepEqual(await tablesIn(tenant, schemaName), expectedTenantTables);
+  assert.deepEqual(
+    await tablesIn(tenant, schemaName),
+    otpRetired
+      ? expectedTenantTables
+      : [...expectedTenantTables, 'otp_challenges'].sort(),
+  );
   assert.deepEqual(
     await tenant.query(
       `SELECT to_regprocedure($1) AS function,
@@ -160,27 +170,112 @@ const verifyFeedRemoval = async (
   await applyRemoval();
 };
 
-const run = async (): Promise<void> => {
-  const config = createDatabaseConfig();
+const verifyOtpRetirement = async (
+  db: DataSource,
+  manager: TenantManagerService,
+  schemaName: string,
+): Promise<void> => {
+  const table = `"${schemaName}"."otp_challenges"`;
+  const runContract = (revert = false) =>
+    runTenantOtpContract(
+      manager.createMigrationDataSource({ schemaName }),
+      revert,
+    );
+  const assertHistory = async (applied: boolean) => {
+    assert.deepEqual(
+      await db.query(
+        `SELECT name FROM "${schemaName}".tenant_migrations WHERE name = $1`,
+        [OTP_RETIREMENT],
+      ),
+      applied ? [{ name: OTP_RETIREMENT }] : [],
+    );
+  };
+  await assert.rejects(runContract(true), /not the last applied migration/);
+  await db.query(`ALTER TABLE ${table} RENAME TO withheld_otp_challenges`);
+  await assert.rejects(
+    runContract(),
+    /relation .*otp_challenges.* does not exist/,
+  );
+  await assertHistory(false);
+  await db.query(
+    `ALTER TABLE "${schemaName}".withheld_otp_challenges RENAME TO otp_challenges`,
+  );
+  const [{ id }] = await db.query<Array<{ id: number }>>(
+    `INSERT INTO "${schemaName}"."user" (name, email, password) VALUES ('Test', 'test@example.invalid', 'fixture') RETURNING id`,
+  );
+
+  const writer = db.createQueryRunner();
+  await writer.startTransaction();
+  try {
+    await writer.query(
+      `INSERT INTO ${table} ("userId", email, purpose, "codeHash", "expiresAt", "maxAttempts")
+      VALUES ($1, 'test@example.invalid', 'EMAIL_VERIFICATION', repeat('0', 64), now() + interval '1 hour', 5)`,
+      [id],
+    );
+    // This row is invisible to the migration until the writer commits.
+    const refusal = runContract().then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    try {
+      const deadline = Date.now() + 8_000;
+      for (;;) {
+        const [{ waiting }] = await db.query<Array<{ waiting: boolean }>>(
+          `SELECT EXISTS (SELECT FROM pg_locks WHERE relation = $1::regclass AND mode = 'AccessExclusiveLock' AND NOT granted) AS waiting`,
+          [table],
+        );
+        if (waiting) break;
+        assert.ok(
+          Date.now() < deadline,
+          'contraction should wait for the writer',
+        );
+        await delay(20);
+      }
+    } finally {
+      await writer.commitTransaction();
+      const failure = await refusal;
+      assert.ok(
+        failure instanceof Error &&
+          /unconsumed, unexpired/.test(failure.message),
+        'committed active challenge must prevent retirement',
+      );
+    }
+  } finally {
+    if (writer.isTransactionActive) await writer.rollbackTransaction();
+    await writer.release();
+  }
+  await assertHistory(false);
+  await assertTenantInventory(db, schemaName);
+  await db.query(
+    `UPDATE ${table} SET "expiresAt" = now() - interval '1 second'`,
+  );
+  await db.query(
+    `INSERT INTO ${table} ("userId", email, purpose, "codeHash", "expiresAt", "consumedAt", "maxAttempts")
+    VALUES ($1, 'test@example.invalid', 'PASSWORD_RESET', repeat('0', 64), now() + interval '1 hour', now(), 5)`,
+    [id],
+  );
+  await runContract();
+  await assertHistory(true);
+  await assertTenantInventory(db, schemaName, true);
+  assert.equal(await runContract(), 'OTP retirement already applied');
+  await runContract(true);
+  await assertHistory(false);
+  await assertTenantInventory(db, schemaName);
+  assert.deepEqual(await db.query(`SELECT count(*)::int FROM ${table}`), [
+    { count: 0 },
+  ]);
+  await runContract();
+  await assertHistory(true);
+};
+
+const verify = async (config: ConfigService<IENV>): Promise<void> => {
   const control = new DataSource(buildDataSourceOptions(config));
   let platform: DataSource | undefined;
   const manager = new TenantManagerService(config);
-  const ownedSchemas: string[] = [];
 
   await control.initialize();
   try {
-    const existing = await control.query<Array<{ schema_name: string }>>(
-      'SELECT schema_name FROM information_schema.schemata WHERE schema_name = ANY($1)',
-      [ALL_SCHEMAS],
-    );
-    assert.equal(
-      existing.length,
-      0,
-      `Verification schemas already exist: ${existing.map((row) => row.schema_name).join(', ')}`,
-    );
-
     await control.query(`CREATE SCHEMA "${PLATFORM_SCHEMA}"`);
-    ownedSchemas.push(PLATFORM_SCHEMA);
     platform = new DataSource(
       buildPlatformDataSourceOptions(config, PLATFORM_SCHEMA),
     );
@@ -209,7 +304,6 @@ const run = async (): Promise<void> => {
     const tenantMigrations = new TenantMigrationService(manager, platform);
     for (const schemaName of TENANT_SCHEMAS) {
       await control.query(`CREATE SCHEMA "${schemaName}"`);
-      ownedSchemas.push(schemaName);
     }
     const [existingSchema, freshSchema] = TENANT_SCHEMAS;
     const previous = manager.createMigrationDataSource({
@@ -274,6 +368,13 @@ const run = async (): Promise<void> => {
       await previous.destroy();
     }
 
+    await assert.rejects(
+      runTenantOtpContract(
+        manager.createMigrationDataSource({ schemaName: existingSchema }),
+        false,
+      ),
+      /Apply ordinary tenant migrations before OTP retirement/,
+    );
     const current = manager.createMigrationDataSource({
       schemaName: existingSchema,
     });
@@ -283,6 +384,7 @@ const run = async (): Promise<void> => {
     } finally {
       await current.destroy();
     }
+    await verifyOtpRetirement(platform, manager, existingSchema);
     assert.deepEqual(
       await platform.query(
         `SELECT name FROM "${existingSchema}".permissions WHERE key = $1`,
@@ -300,20 +402,81 @@ const run = async (): Promise<void> => {
         (await tenantMigrations.migrate(schemaName)).executedMigrations.length,
         0,
       );
-      await assertTenantInventory(platform, schemaName);
+      await assertTenantInventory(
+        platform,
+        schemaName,
+        schemaName === existingSchema,
+      );
       await assertNoSchemaDrift(await manager.getDataSource({ schemaName }));
     }
 
     console.log(
-      'Verified platform and tenant schema parity, tenant isolation, guarded hero slide rollback, data preservation across feed removal/rollback/reapply, and idempotent reruns',
+      'Verified schema parity, tenant isolation, hero slide rollback, staged OTP retirement, empty OTP rollback, and idempotent reruns',
     );
   } finally {
     await manager.onModuleDestroy();
     if (platform?.isInitialized) await platform.destroy();
-    for (const schemaName of ownedSchemas) {
-      await control.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`);
-    }
     await control.destroy();
+  }
+};
+
+const run = async (): Promise<void> => {
+  const value = process.env.MIGRATION_VERIFY_DATABASE_URL;
+  if (!value)
+    throw new Error(
+      'MIGRATION_VERIFY_DATABASE_URL must opt in to a disposable PostgreSQL server',
+    );
+  const url = new URL(value);
+  if (
+    !['postgres:', 'postgresql:'].includes(url.protocol) ||
+    !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) ||
+    !url.username ||
+    url.pathname !== '/postgres' ||
+    url.search ||
+    url.hash
+  ) {
+    throw new Error(
+      'Use a loopback PostgreSQL URL with an explicit user and /postgres maintenance database, without query options',
+    );
+  }
+  const connection = {
+    host: url.hostname.replace(/^\[|\]$/g, ''),
+    port: Number(url.port || 5432),
+    username: decodeURIComponent(url.username),
+    password: decodeURIComponent(url.password),
+  };
+  const admin = new DataSource({
+    type: 'postgres',
+    ...connection,
+    database: 'postgres',
+    installExtensions: false,
+  });
+  const name = `migration_verify_${randomUUID().replaceAll('-', '')}`;
+  await admin.initialize();
+  try {
+    await admin.query(`CREATE DATABASE "${name}" TEMPLATE template0`);
+    try {
+      await verify(
+        new ConfigService<IENV>({
+          db: {
+            ...connection,
+            name,
+            synchronize: false,
+            syncTenants: false,
+            logging: false,
+            ssl: false,
+            tenantPoolSize: 2,
+            tenantStorageCapacityBytes: 1_000,
+            tenantDbCapacityBytes: 1_000,
+            statementTimeoutMs: 15_000,
+          },
+        } satisfies Pick<IENV, 'db'>),
+      );
+    } finally {
+      await admin.query(`DROP DATABASE "${name}"`);
+    }
+  } finally {
+    await admin.destroy();
   }
 };
 

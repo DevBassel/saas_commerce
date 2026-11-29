@@ -595,7 +595,6 @@ describe('AuthService email OTP flows', () => {
     it('marks the email verified for EMAIL_VERIFICATION', async () => {
       mocks.emailOtp.verify.mockResolvedValue({
         user: makeUser(),
-        challenge: {},
       });
 
       const result = await tenantStorage.run(TENANT_CTX, () =>
@@ -618,11 +617,6 @@ describe('AuthService email OTP flows', () => {
     it.each(['LOGIN_MFA', 'UNSUPPORTED_PURPOSE', OtpPurpose.SENSITIVE_ACTION])(
       'rejects %s before consuming the code or issuing credentials',
       async (purpose) => {
-        mocks.emailOtp.verify.mockResolvedValue({
-          user: makeUser(),
-          challenge: {},
-        });
-
         const error = (await tenantStorage
           .run(TENANT_CTX, () =>
             service.verifyEmailOtp({
@@ -666,7 +660,6 @@ describe('AuthService email OTP flows', () => {
     it('verifies the code, hashes the password and revokes sessions', async () => {
       mocks.emailOtp.verify.mockResolvedValue({
         user: makeUser(),
-        challenge: {},
       });
       hashMock.mockResolvedValue('new-hash');
 

@@ -2,7 +2,13 @@ import { Logger } from '@nestjs/common';
 import { EmailService } from '../email.service';
 import { LogEmailTransport } from '../transports/log-email.transport';
 import { MemoryEmailTransport } from '../transports/memory-email.transport';
+import { SmtpEmailTransport } from '../transports/smtp-email.transport';
 import { buildOtpEmail } from '../templates/otp-email.template';
+
+const mockSendMail = jest.fn();
+jest.mock('nodemailer', () => ({
+  createTransport: () => ({ sendMail: mockSendMail }),
+}));
 
 const buildConfig = (appName = 'saas_store', fromName = 'Acme Store') =>
   ({
@@ -10,8 +16,9 @@ const buildConfig = (appName = 'saas_store', fromName = 'Acme Store') =>
       if (key === 'email')
         return {
           provider: 'memory',
-          fromAddress: 'no-reply@acme.dev',
+          fromAddress: 'no-reply@example.invalid',
           fromName,
+          smtp: { host: 'smtp.example.invalid', port: 2525, secure: false },
         };
       if (key === 'app') return { name: appName };
       throw new Error(`unexpected config key ${key}`);
@@ -70,27 +77,60 @@ describe('EmailService', () => {
   });
 });
 
-describe('LogEmailTransport', () => {
-  it('logs recipient and subject but never the code', async () => {
-    const logSpy = jest
-      .spyOn(Logger.prototype, 'log')
-      .mockImplementation(() => undefined);
-    const template = buildOtpEmail({
-      code: '987654',
+describe('email transports', () => {
+  const message = Object.freeze({
+    to: 'recipient@example.invalid',
+    ...buildOtpEmail({
+      code: 'test-only-otp-marker',
       purpose: 'EMAIL_VERIFICATION',
       expiresInSeconds: 600,
       displayName: 'Acme Store',
-    });
+    }),
+  });
+  let log: jest.SpyInstance;
+  let errorLog: jest.SpyInstance;
 
-    await new LogEmailTransport().send({
-      to: 'jane@test.dev',
-      ...template,
-    });
+  beforeEach(() => {
+    log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+    errorLog = jest.spyOn(Logger.prototype, 'error').mockImplementation();
+  });
 
-    const logged = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
-    expect(logged).toContain('jane@test.dev');
-    expect(logged).not.toContain('987654');
-    logSpy.mockRestore();
+  afterEach(() => {
+    jest.restoreAllMocks();
+    mockSendMail.mockReset();
+  });
+
+  it('logs only the queue event in the development transport', async () => {
+    await new LogEmailTransport().send(message);
+
+    expect(log.mock.calls).toStrictEqual([['email queued']]);
+    expect(errorLog).not.toHaveBeenCalled();
+  });
+
+  it('logs only the SMTP failure event and rethrows the provider error', async () => {
+    const failure = new Error(`DATA rejected: ${message.text}`);
+    mockSendMail.mockRejectedValueOnce(failure);
+
+    await expect(
+      new SmtpEmailTransport(buildConfig()).send(message),
+    ).rejects.toBe(failure);
+
+    expect(errorLog.mock.calls).toStrictEqual([['email delivery failed']]);
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  it('delivers the original message via SMTP without logging it', async () => {
+    mockSendMail.mockResolvedValueOnce({ accepted: [message.to] });
+
+    await expect(
+      new SmtpEmailTransport(buildConfig()).send(message),
+    ).resolves.toBeUndefined();
+
+    expect(mockSendMail.mock.calls).toStrictEqual([
+      [{ from: '"Acme Store" <no-reply@example.invalid>', ...message }],
+    ]);
+    expect(log).not.toHaveBeenCalled();
+    expect(errorLog).not.toHaveBeenCalled();
   });
 });
 

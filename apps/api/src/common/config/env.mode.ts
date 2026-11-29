@@ -88,9 +88,9 @@ export const buildEnv = (): IENV => ({
   },
   otp: {
     length: process.env.OTP_LENGTH ? Number(process.env.OTP_LENGTH) : 6,
-    expirationSeconds: process.env.OTP_EXPIRATION_SECONDS
-      ? Number(process.env.OTP_EXPIRATION_SECONDS)
-      : 600,
+    expirationSeconds: Number(
+      process.env.OTP_TTL_SECONDS ?? process.env.OTP_EXPIRATION_SECONDS ?? 300,
+    ),
     maxAttempts: process.env.OTP_MAX_ATTEMPTS
       ? Number(process.env.OTP_MAX_ATTEMPTS)
       : 5,

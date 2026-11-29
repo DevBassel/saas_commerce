@@ -1,28 +1,14 @@
 import 'reflect-metadata';
-import { QueryRunner } from 'typeorm';
+import { parseArgs } from 'node:util';
+import { DataSource, QueryRunner } from 'typeorm';
 import { createDatabaseConfig } from './database-config';
 import {
   assertTenantSchemaName,
   buildPlatformDataSourceOptions,
 } from './data-source-options';
+import { runTenantOtpContract } from './tenant-otp-contract';
 import { TenantManagerService } from '../modules/tenants/services/tenant-manager.service';
 import { TenantMigrationService } from '../modules/tenants/services/tenant-migration.service';
-import { DataSource } from 'typeorm';
-
-type MigrationScope = 'all' | 'platform' | 'tenants';
-
-const argumentValue = (name: string): string | undefined => {
-  const index = process.argv.indexOf(name);
-  return index === -1 ? undefined : process.argv[index + 1];
-};
-
-const parseScope = (): MigrationScope => {
-  const scope = argumentValue('--scope') ?? 'all';
-  if (scope !== 'all' && scope !== 'platform' && scope !== 'tenants') {
-    throw new Error(`Invalid migration scope: ${scope}`);
-  }
-  return scope;
-};
 
 const withAdvisoryLock = async <T>(
   queryRunner: QueryRunner,
@@ -75,10 +61,33 @@ const withAdvisoryLock = async <T>(
 };
 
 const run = async (): Promise<void> => {
-  const scope = parseScope();
-  const requestedTenant = argumentValue('--tenant');
+  const { values, tokens } = parseArgs({
+    args: process.argv.slice(2).filter((arg) => arg !== '--'),
+    tokens: true,
+    options: {
+      scope: { type: 'string', default: 'all' },
+      tenant: { type: 'string' },
+      revert: { type: 'boolean', default: false },
+    },
+  });
+  const flags = tokens
+    .filter((token) => token.kind === 'option')
+    .map((token) => token.name);
+  if (new Set(flags).size !== flags.length) {
+    throw new Error('Specify each migration option only once');
+  }
+  const { scope, tenant: requestedTenant, revert } = values;
+  if (!['all', 'platform', 'tenants', 'otp-contract'].includes(scope)) {
+    throw new Error(`Invalid migration scope: ${scope}`);
+  }
   if (requestedTenant && scope === 'platform') {
     throw new Error('--tenant cannot be used with --scope platform');
+  }
+  if (scope === 'otp-contract' && !requestedTenant) {
+    throw new Error('--scope otp-contract requires one registered --tenant');
+  }
+  if (revert && scope !== 'otp-contract') {
+    throw new Error('--revert is only supported with --scope otp-contract');
   }
 
   const config = createDatabaseConfig();
@@ -89,6 +98,23 @@ const run = async (): Promise<void> => {
 
   await platformDataSource.initialize();
   try {
+    if (scope === 'otp-contract' && requestedTenant) {
+      const [schemaName] = await registeredTenantSchema(
+        platformDataSource,
+        requestedTenant,
+      );
+      const result = await withAdvisoryLock(
+        platformDataSource.createQueryRunner(),
+        `saas-commerce:tenant-migrations:${schemaName}`,
+        () =>
+          runTenantOtpContract(
+            tenantManager.createMigrationDataSource({ schemaName }),
+            revert,
+          ),
+      );
+      console.log(`Tenant ${schemaName}: ${result}`);
+      return;
+    }
     if (scope === 'all' || scope === 'platform') {
       const migrations = await withAdvisoryLock(
         platformDataSource.createQueryRunner(),

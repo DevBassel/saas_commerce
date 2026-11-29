@@ -1,4 +1,5 @@
 import { ConfigService } from '@nestjs/config';
+import { join } from 'node:path';
 import { IDB, IENV } from '../../common/config/env.interface';
 import {
   PLATFORM_MIGRATIONS_TABLE,
@@ -51,6 +52,7 @@ describe('migration datasource options', () => {
       schema: 'tenant_acme',
       entities: TENANT_ENTITIES,
       poolSize: 1,
+      migrations: [join(__dirname, '../migrations/tenant/*{.ts,.js}')],
       migrationsTableName: TENANT_MIGRATIONS_TABLE,
       migrationsRun: false,
       synchronize: false,

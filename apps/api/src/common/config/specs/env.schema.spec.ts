@@ -1,3 +1,5 @@
+import { ConfigModule } from '@nestjs/config';
+import { buildEnv } from '../env.mode';
 import { EnvSchema } from '../env.schema';
 
 const SECRET = `a1b2c3d4e5f6${'a'.repeat(40)}`;
@@ -120,6 +122,45 @@ describe('EnvSchema', () => {
     const result = validate() as unknown as { value: Record<string, unknown> };
     expect(result.value.CACHE_ENABLED).toBe(true);
   });
+
+  it.each([
+    [{}, 300],
+    [{ OTP_EXPIRATION_SECONDS: '600' }, 600],
+    [{ OTP_TTL_SECONDS: '90', OTP_EXPIRATION_SECONDS: '600' }, 90],
+  ] as const)(
+    'propagates %j as a %i-second OTP TTL through Nest validation',
+    async (settings, expected) => {
+      const env = Object.fromEntries(
+        Object.entries({ ...baseEnv(), ...settings }).map(([key, value]) => [
+          key,
+          String(value),
+        ]),
+      );
+      const replaced = jest.replaceProperty(process, 'env', env);
+      try {
+        await ConfigModule.forRoot({
+          ignoreEnvFile: true,
+          validationSchema: EnvSchema,
+        });
+        expect(process.env.OTP_TTL_SECONDS).toBe(String(expected));
+        expect(buildEnv().otp.expirationSeconds).toBe(expected);
+      } finally {
+        replaced.restore();
+      }
+    },
+  );
+
+  it.each(['OTP_TTL_SECONDS', 'OTP_EXPIRATION_SECONDS'])(
+    'accepts only integers from 30 through 86400 for %s',
+    (key) => {
+      for (const value of [30, 86400]) {
+        expect(validate({ [key]: value }).error).toBeUndefined();
+      }
+      for (const value of [29, 30.5, 86401]) {
+        expect(errorKeys(validate({ [key]: value }))).toContain(key);
+      }
+    },
+  );
 
   it('rejects an invalid NODE_ENV', () => {
     expect(errorKeys(validate({ NODE_ENV: 'staging' }))).toContain('NODE_ENV');

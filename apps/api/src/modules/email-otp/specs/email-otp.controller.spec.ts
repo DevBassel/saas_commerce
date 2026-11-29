@@ -32,7 +32,7 @@ describe('EmailOtpController', () => {
         email: 'test@test.dev',
         purpose: OtpPurpose.EMAIL_VERIFICATION,
       };
-      const expected = { success: true };
+      const expected = { success: true, resendCooldownSeconds: 60 };
       authService.requestEmailOtp.mockResolvedValue(expected);
 
       const result = await controller.request(dto);
@@ -49,10 +49,7 @@ describe('EmailOtpController', () => {
         code: '123456',
         purpose: OtpPurpose.EMAIL_VERIFICATION,
       };
-      const expected = {
-        challenge: { id: 'ch_1' },
-        user: { id: 1, email: 'test@test.dev' },
-      };
+      const expected = { verified: true };
       authService.verifyEmailOtp.mockResolvedValue(expected);
 
       const result = await controller.verify(dto);

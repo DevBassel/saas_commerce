@@ -55,6 +55,8 @@ const optionalSecretRule = (label: string): joi.StringSchema =>
       'any.invalid': `"${label}" must not contain a placeholder value in production`,
     });
 
+const otpTtlSeconds = joi.number().integer().min(30).max(86400);
+
 export const EnvSchema = joi.object({
   // APP
   NODE_ENV: joi.string().valid('development', 'production', 'test').required(),
@@ -165,12 +167,13 @@ export const EnvSchema = joi.object({
   SEED_ALLOW_PRODUCTION: joi.boolean().default(false),
   // Email OTP
   OTP_LENGTH: joi.number().integer().min(4).max(10).default(6),
-  OTP_EXPIRATION_SECONDS: joi
-    .number()
-    .integer()
-    .min(30)
-    .max(86400)
-    .default(600),
+  OTP_EXPIRATION_SECONDS: otpTtlSeconds,
+  // Nest copies Joi defaults into process.env before buildEnv reads either key.
+  OTP_TTL_SECONDS: otpTtlSeconds.default(
+    joi.ref('OTP_EXPIRATION_SECONDS', {
+      adjust: (legacy?: number) => legacy ?? 300,
+    }),
+  ),
   OTP_MAX_ATTEMPTS: joi.number().integer().min(1).max(20).default(5),
   OTP_RESEND_COOLDOWN_SECONDS: joi
     .number()

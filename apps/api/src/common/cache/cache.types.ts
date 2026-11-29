@@ -31,6 +31,8 @@ export interface CacheStore {
 }
 
 export const CACHE_STORE = Symbol('CACHE_STORE');
+/** Shared command client; consumers must not subscribe on it or close it. */
+export const REDIS_CLIENT = Symbol('REDIS_CLIENT');
 
 export type CacheStatus = 'hit' | 'miss' | 'bypass';
 

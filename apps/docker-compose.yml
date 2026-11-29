@@ -3,13 +3,23 @@ services:
     image: redis:7-alpine
     ports:
       - "127.0.0.1:6379:6379"
-    # Cache-only: bound memory with LRU eviction, no persistence.
+    # Reject memory-growing writes rather than evicting throttle counters.
     command:
       - redis-server
       - --maxmemory
       - 256mb
       - --maxmemory-policy
-      - allkeys-lru
+      - noeviction
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      # Slowlog stores command arguments, including verifier writes.
+      - --slowlog-log-slower-than
+      - "-1"
+    # Disabling saves alone would still allow an old dump.rdb to load on startup.
+    tmpfs:
+      - /data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s

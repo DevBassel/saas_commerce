@@ -145,6 +145,19 @@ describe('buildEnv', () => {
     expect(buildEnv().stripe.applicationFeeBps).toBe(0);
   });
 
+  it.each([
+    [undefined, undefined, 300],
+    [undefined, '720', 720],
+    ['90', undefined, 90],
+    ['90', '600', 90],
+  ] as const)(
+    'maps OTP_TTL_SECONDS=%s and OTP_EXPIRATION_SECONDS=%s to %i seconds',
+    (current, legacy, expected) => {
+      populate({ OTP_TTL_SECONDS: current, OTP_EXPIRATION_SECONDS: legacy });
+      expect(buildEnv().otp.expirationSeconds).toBe(expected);
+    },
+  );
+
   it('defaults the statement timeout and cache groups', () => {
     populate({
       DB_STATEMENT_TIMEOUT_MS: undefined,

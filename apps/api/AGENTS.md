@@ -20,7 +20,7 @@ Run from the repository root with a filter, or from `apps/api` directly.
 - `pnpm --filter saas_store_api test` — Jest unit specs (`src/**/*.spec.ts`, config inline in
   `package.json`; `moduleNameMapper` maps `src/*`, coverage excludes DTOs/modules/enums/entities).
 - `pnpm --filter saas_store_api test:integration` runs integration specs excluded from `test`;
-  the live Redis suite skips when `REDIS_URL` is unset.
+  the live Redis suites skip when `REDIS_URL` is unset. Use a disposable standalone Redis 7+.
 - `pnpm --filter saas_store_api test:e2e` boots `AppModule` using `test/jest-e2e.json`.
 - `pnpm --filter saas_store_api migration:run` applies platform migrations, then migrations for
   registered tenants. Run it before first boot. For deployment, run a single migration job before
@@ -95,7 +95,7 @@ outside the API prefix (`/api/v1` by default). This does not change tenant resol
   `SUPER_ADMIN` role. The platform user table is named `user` (singular), not `users`.
 - **Tenant schema `tenant_<slug>`**: isolated `user`, `roles`, `permissions`, `user_permissions`,
   `products`, `product_images`, `categories`, `carts`, `cart_items`, `orders`, `order_items`,
-  `payments`, `order_refunds`, `addresses`, `coupons`, `coupon_redemptions`, `otp_challenges`,
+  `payments`, `order_refunds`, `addresses`, `coupons`, `coupon_redemptions`,
   `hero_slides`, `hero_slide_image_cleanup`.
   The same email may exist across tenants.
 - **Resolution** (`TenantResolutionService`, shared by middleware and guard): `x-tenant-id` →
@@ -148,23 +148,19 @@ Register tenant-only entities in `src/modules/tenants/utils/tenant-entities.ts`,
 
 ## Email OTP
 
-- `src/modules/email-otp/` owns generation, storage, throttling counters and atomic consumption
-  (`EmailOtpService`); `src/modules/email/` is the delivery seam (`EmailService` over an
-  `EMAIL_TRANSPORT` factory: `smtp` via `nodemailer`, `log` for dev, `memory` for tests). Provider is
-  selected by `EMAIL_PROVIDER`; the `log` transport never writes the code.
-- `OtpChallenge` (`otp_challenges`) is a **tenant** entity in `TENANT_ENTITIES`, not
-  `PLATFORM_ENTITIES`. At most one active row per `(userId, purpose)` via a partial unique index
-  (`WHERE "consumedAt" IS NULL`). `codeHash = hex(HMAC-SHA256(OTP_HASH_SECRET, "<id>:<code>"))`,
-  compared with `timingSafeEqual`; the challenge id is generated in-app so it can be part of the
-  HMAC. Resend replaces the prior challenge; verify locks the latest row (`pessimistic_write`) and
-  consumes it exactly once.
-- Routes (all `@Public()`, tenant-scoped — clients must send `x-tenant-slug`/`x-tenant-id` or use
-  the tenant subdomain): `POST /auth/email-otp/request` (generic `200` even for unknown emails),
-  `POST /auth/email-otp/verify`, `POST /auth/password-reset/confirm`. `POST /auth/register` also
-  dispatches an `EMAIL_VERIFICATION` OTP. Errors use `{ code, message }`: `OTP_INVALID`,
-  `OTP_EXPIRED`, `OTP_ALREADY_USED`, `OTP_TOO_MANY_ATTEMPTS`, `OTP_PURPOSE_REQUIRES_CONFIRM`.
-- Platform (`SUPER_ADMIN`) OTP is out of scope. The initial tenant migration creates the OTP table
-  and indexes; development and production use the same migration track.
+- `EmailOtpService` looks up the tenant `User` and dispatches via `EmailService`. `OtpRedisService`
+  uses the shared `REDIS_CLIENT` to issue, rate-limit and consume codes. Its key hashes the immutable
+  user ID and normalized stored email together; an email-only digest would merge distinct accounts.
+  Do not add a SQL entity, fallback store or second Redis client. `AuthService` applies the account change.
+- `POST /auth/email-otp/request` returns `{ success: true, resendCooldownSeconds }` for unknown
+  emails, suppressed sends and delivery failures. Explicit OTP operations fail closed with
+  `503 OTP_STORAGE_UNAVAILABLE` on Redis errors; `POST /auth/register` dispatch is best effort.
+- `POST /auth/email-otp/verify` verifies tenant email; only `POST /auth/password-reset/confirm`
+  consumes a reset code. `SENSITIVE_ACTION` is requestable but has no verification flow. Platform
+  login and store registration do not use OTP. See the [OTP workflow](src/modules/email-otp/workflow.md)
+  for routes, key/TTL semantics and the logging audit.
+- Ordinary migrations and provisioning leave the legacy tenant table unused. Never mix SQL and
+  Redis OTP replicas. Follow the [opt-in retirement and rollback runbook](src/database/MIGRATIONS.md#postgresql-otp-retirement).
 
 ## Data model
 
@@ -512,9 +508,10 @@ unchanged and applies to every request, including cache hits.
   deletes the keys in the namespace index, and publishes `cache:invalidate`; every replica marks
   its local in-flight loads stale. A write whose captured version no longer matches is rejected and
   retried once. Invalidation never uses `KEYS`/`SCAN`.
-- `CACHE_MAX_ENTRY_BYTES` is enforced by the store. Bound Redis with `maxmemory` +
-  `maxmemory-policy allkeys-lru`. Under memory pressure, eviction of a namespace index or version
-  key weakens invalidation to the entry TTL, so size `maxmemory` above the working set.
+- `CACHE_MAX_ENTRY_BYTES` bounds cache entries. The same `REDIS_URL` command client serves OTPs
+  even with `CACHE_ENABLED=false`. Use standalone Redis 7+, `maxmemory-policy noeviction` and
+  capacity for both workloads; monitor rejected writes/OOM. Do not flush the shared database or
+  load old RDB/AOF state. Cache reads can fall back to PostgreSQL; OTP operations cannot.
 - The only cacheable routes are `GET /products`, `GET /products/:id`, `GET /categories`,
   `GET /categories/:id`, `GET /subscription/plans`, and `GET /platform/subscription-plans`.
   `@CacheResponse({ policy, scope })` on any other route is ignored with a warning. Plans use the
@@ -548,7 +545,8 @@ Groups in `IENV` (`env.interface.ts`): `app` (`APP_*`, `BOOTSTRAP_SUPER_ADMIN_*`
 `MAX_PRODUCT_IMAGES`), `stripe` (`STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY`,
 `STRIPE_WEBHOOK_SECRET`, `STRIPE_APPLICATION_FEE_BPS`, optional
 `STRIPE_ONBOARDING_RETURN_URL`, `STRIPE_ONBOARDING_REFRESH_URL`), `seeding`
-(`SEED_ALLOW_PRODUCTION`), `otp` (`OTP_LENGTH`, `OTP_EXPIRATION_SECONDS`, `OTP_MAX_ATTEMPTS`,
+(`SEED_ALLOW_PRODUCTION`), `otp` (`OTP_LENGTH`, `OTP_TTL_SECONDS` (legacy fallback
+`OTP_EXPIRATION_SECONDS`; default 300 seconds), `OTP_MAX_ATTEMPTS`,
 `OTP_RESEND_COOLDOWN_SECONDS`, `OTP_MAX_REQUESTS`, `OTP_REQUEST_WINDOW_SECONDS`, `OTP_HASH_SECRET`,
 `OTP_REQUIRE_EMAIL_VERIFIED`), `email` (`EMAIL_PROVIDER` = `smtp|log|memory`, `EMAIL_FROM_ADDRESS`,
 `EMAIL_FROM_NAME`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_SECURE`), `cache`

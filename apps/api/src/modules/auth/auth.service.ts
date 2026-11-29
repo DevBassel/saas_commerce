@@ -67,7 +67,7 @@ export class AuthService {
       });
     } catch {
       this.logger.error(
-        `Failed to dispatch the registration verification OTP for ${email}`,
+        `Failed to dispatch the registration verification OTP for tenant=${tenant.id}`,
       );
     }
   }

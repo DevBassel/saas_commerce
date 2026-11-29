@@ -68,6 +68,10 @@ export class RedisCacheStore implements CacheStore {
     });
   }
 
+  get commandClient(): Redis {
+    return this.client;
+  }
+
   async get<T>(key: string): Promise<CacheEntry<T> | null> {
     const raw = await this.client.get(key);
     if (raw === null) return null;
@@ -141,6 +145,7 @@ export class RedisCacheStore implements CacheStore {
       this.subscriber ??
       this.createClient({
         enableOfflineQueue: true,
+        autoResendUnfulfilledCommands: true,
         maxRetriesPerRequest: null,
         retryStrategy: (times: number) => Math.min(times * 200, 5000),
       });
@@ -190,7 +195,9 @@ export class RedisCacheStore implements CacheStore {
     const options: RedisOptions = {
       lazyConnect: false,
       enableOfflineQueue: false,
-      maxRetriesPerRequest: 1,
+      // A lost reply is ambiguous: replaying an OTP script could charge the same guess twice.
+      autoResendUnfulfilledCommands: false,
+      maxRetriesPerRequest: 0,
       connectTimeout: this.options.redis.connectTimeoutMs,
       commandTimeout: this.options.redis.commandTimeoutMs,
       ...(this.options.redis.tls ? { tls: {} } : {}),

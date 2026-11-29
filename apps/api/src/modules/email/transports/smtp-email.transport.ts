@@ -36,11 +36,7 @@ export class SmtpEmailTransport implements EmailTransport {
         html: message.html,
       });
     } catch (error) {
-      this.logger.error(
-        `email delivery failed to=${message.to}: ${
-          error instanceof Error ? error.message : 'unknown error'
-        }`,
-      );
+      this.logger.error('email delivery failed');
       throw error;
     }
   }

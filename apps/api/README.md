@@ -19,18 +19,17 @@ tenant registry and the selected schema.
 Main responsibilities:
 
 - Provision and manage tenant stores.
-- Isolate tenant users, RBAC data, catalog, carts, orders, payments, addresses, coupons, and OTPs.
+- Isolate tenant users, RBAC data, catalog, carts, orders, payments, addresses, and coupons.
 - Authenticate tenant and platform users with separate access and refresh JWTs.
 - Enforce roles, permissions, verified email, tenant status, rate limits, and subscription limits.
 - Process Stripe Connect order payments and platform-account subscription payments.
 - Store product images in Cloudflare R2 and enforce per-tenant storage quotas.
-- Cache selected catalog and plan reads in Redis with tenant-aware keys and invalidation.
+- Store short-lived tenant email OTPs in Redis and cache selected catalog and plan reads there.
 - Seed platform and tenant reference data through one registry-driven seeding subsystem.
 
 The implementation uses controllers for HTTP concerns, services for domain operations, TypeORM
 repositories for persistence, decorators plus global guards for policy enforcement, and explicit
-transactions for operations such as checkout, coupon consumption, OTP verification, and storage
-accounting.
+transactions for operations such as checkout, coupon consumption, and storage accounting.
 
 ### High-level architecture
 
@@ -48,7 +47,7 @@ flowchart LR
 
     PublicDS --> PublicSchema[(PostgreSQL public schema)]
     TenantDS --> TenantSchema[(PostgreSQL tenant schema)]
-    Services --> Redis[(Redis cache)]
+    Services --> Redis[(Redis response cache and OTP state)]
     Services --> R2[(Cloudflare R2)]
     Services --> Stripe[Stripe]
     Services --> Email[Email transport]
@@ -71,10 +70,10 @@ Primary composition files:
 | NestJS 10                           | HTTP application, modules, dependency injection, guards, interceptors, middleware, and controllers.               |
 | TypeScript 5                        | Application source, DTOs, configuration types, tests, and build output.                                           |
 | PostgreSQL 16                       | Public platform schema plus one physical schema per tenant.                                                       |
-| TypeORM 0.3                         | Public and tenant DataSources, repositories, relationships, transactions, locks, indexes, and synchronization.    |
+| TypeORM 0.3                         | Public and tenant DataSources, repositories, relationships, transactions, locks, indexes, and migrations.        |
 | JWT and bcrypt                      | Access/refresh tokens through `@nestjs/jwt`; password hashing and verification through `bcrypt`.                  |
 | RBAC                                | Roles, role permissions, direct user permissions, rank checks, and permission decorators.                         |
-| Redis and ioredis                   | Shared response cache, namespace invalidation, cross-instance invalidation messages, and cache health.            |
+| Redis and ioredis                   | Expiring OTP state and atomic consumption; shared response cache, namespace invalidation, and cache health.      |
 | Cloudflare R2                       | S3-compatible product image storage through `@aws-sdk/client-s3`.                                                 |
 | Stripe                              | Connect onboarding, destination-charge order payments, webhooks, refunds, and one-off subscription plan payments. |
 | Nodemailer                          | SMTP email transport. Log and memory transports support development and tests.                                    |
@@ -99,7 +98,7 @@ apps/api/
 |   |-- core.module.ts           # global infrastructure modules
 |   |-- common/
 |   |   |-- cache/               # Redis store, policies, interceptor, invalidation
-|   |   |-- config/              # Joi schema, typed config, CORS, DataSource factory
+|   |   |-- config/              # Joi schema, typed config, CORS
 |   |   |-- constants/           # shared roles, permissions, and currency types
 |   |   |-- db/                  # money transformer and unique-conflict retry
 |   |   |-- health/              # aggregate health endpoint
@@ -108,6 +107,7 @@ apps/api/
 |   |   |-- pagination/          # pagination DTOs and helpers
 |   |   |-- storage/             # Cloudflare R2 module, service, and health route
 |   |   `-- utils/               # shared money and slug utilities
+|   |-- database/                # DataSource options, platform and tenant migrations
 |   `-- modules/
 |       |-- addresses/           # customer delivery addresses
 |       |-- auth/                # JWT flows, tenant middleware, guards, decorators
@@ -140,7 +140,7 @@ apps/api/
 `-- tsconfig.build.json
 ```
 
-There is no separate `src/config`, `src/database`, or `src/tenancy` root. Configuration lives in
+There is no separate `src/config` or `src/tenancy` root. Configuration lives in
 `src/common/config`; tenant infrastructure lives in `src/modules/tenants` and `src/modules/auth`.
 Unit and integration specs live in `specs/` directories that mirror their source areas.
 
@@ -152,7 +152,7 @@ All paths below include the default `/api/v1` prefix. Prefix and version are con
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Core and common   | App bootstrap, public DataSource, configuration, validation, logging, throttling, cache, R2, and health.                                                                                            | `GET /health`, `GET /health/storage`, Swagger UI.                                                                                                                                |
 | Auth              | Tenant customer registration, store registration, tenant/platform login, refresh rotation, logout, password reset, and credential issuance. Depends on users, tenants, subscriptions, OTP, and JWT. | `POST /auth/register`, `/auth/register-store`, `/auth/login`, `/auth/login/platform`, `/auth/refresh`, `/auth/logout`, `/auth/logout/platform`, `/auth/password-reset/confirm`.  |
-| Email OTP         | Tenant-schema `OtpChallenge` generation, anti-enumeration responses, resend limits, attempt limits, HMAC hashing, and atomic consumption.                                                           | `POST /auth/email-otp/request`, `POST /auth/email-otp/verify`.                                                                                                                   |
+| Email OTP         | Tenant-scoped Redis challenges, anti-enumeration responses, resend and attempt limits, HMAC verification, and atomic consumption.                                                                   | `POST /auth/email-otp/request`, `POST /auth/email-otp/verify`.                                                                                                                   |
 | Email             | `EmailService` over SMTP, log, or in-memory transports. No HTTP controller.                                                                                                                         | Sends verification and recovery OTP messages.                                                                                                                                    |
 | Users             | Tenant user profiles and management, role assignment, direct permission grants, password/session updates, and platform-user lookup for auth. Main entity: `User`.                                   | Profile, list, create, update, delete, role assignment/removal, and permission grant/revoke operations under `/users`.                                                           |
 | RBAC              | Tenant and platform `Role` and `Permission` management. Protects system roles and reserved keys.                                                                                                    | CRUD under `/roles` and `/permissions`; seeding of platform and tenant role maps.                                                                                                |
@@ -288,7 +288,7 @@ reference.
 ### Registration and login
 
 - `POST /auth/register` is public but tenant-scoped. It creates a `CUSTOMER` and dispatches an
-  email-verification OTP.
+  email-verification OTP best effort; an OTP outage does not undo registration.
 - `POST /auth/register-store` is public and platform-scoped. It creates the public tenant record,
   creates the tenant schema, seeds tenant RBAC, assigns the free plan, creates the `STORE_OWNER`,
   records the owner id, and returns credentials.
@@ -345,15 +345,15 @@ and the shared permission-key union live in [`src/modules/rbac`](src/modules/rba
 
 ### Email OTP
 
-OTP challenges are tenant data. A request for an unknown email returns the same success body as a
-known email and sends nothing. Codes are stored only as an HMAC-SHA256 hash that includes the
-challenge id. Verification locks the newest challenge, checks expiry and attempt limits, and marks
-the challenge consumed exactly once.
+Tenant email verification marks the account verified without signing it in. Password reset uses
+`/auth/password-reset/confirm` and revokes existing sessions. `SENSITIVE_ACTION` can be requested
+but has no verification flow; platform login and store registration do not issue OTPs.
+`OTP_REQUIRE_EMAIL_VERIFIED=true` gates tenant password login, independently of `EmailVerifiedGuard`.
 
-Implemented purposes cover email verification and password reset.
-Platform-admin OTP is not implemented. Set `OTP_REQUIRE_EMAIL_VERIFIED=true` to block password login
-before verification; authenticated tenant routes are independently protected by
-`EmailVerifiedGuard`.
+`/auth/email-otp/request` returns `200 { success: true, resendCooldownSeconds }` for unknown emails,
+suppressed sends and SMTP failure. An explicit OTP operation fails with `503 OTP_STORAGE_UNAVAILABLE`
+on a Redis error, never a SQL fallback. See the [OTP workflow and security audit](src/modules/email-otp/workflow.md)
+for key formats, active and status TTLs, and what is safe to log.
 
 ## Multi-tenant architecture
 
@@ -404,7 +404,7 @@ sequenceDiagram
 - Move-to-front behavior on a cache hit.
 - Pool size from `TENANT_POOL_SIZE`.
 - Destruction on eviction, tenant deactivation, explicit release, and module shutdown.
-- Tenant synchronization only when `DB_SYNCHRONIZE` is true and production policy allows it.
+- Automatic synchronization is disabled; tenant schema changes use versioned migrations.
 
 Tenant services request repositories with an explicit `TenantRef`; the manager does not infer a
 tenant from `AsyncLocalStorage`. Helpers in
@@ -455,7 +455,6 @@ The platform user table is `user` (singular).
 - `Payment`.
 - `Address`.
 - `Coupon` and `CouponRedemption`.
-- `OtpChallenge`.
 
 Important relationships and constraints include:
 
@@ -467,7 +466,6 @@ Important relationships and constraints include:
 - Order-item, address, coupon, and price snapshots preserve checkout history.
 - One default address per user through a partial unique index.
 - Unique coupon code per tenant and unique coupon/order redemption pair.
-- One active OTP challenge per user/purpose through a partial unique index.
 
 Money fields use PostgreSQL numeric columns with shared conversion helpers. Foreign-key delete
 behavior is chosen per history requirement: order snapshots preserve deleted product/user data,
@@ -479,20 +477,18 @@ while dependent cart and image rows cascade.
   redemption, and clears the cart inside a tenant transaction.
 - Coupon rows use pessimistic locks before limit checks and consumption.
 - Storage usage updates lock the public tenant row and reject capacity overflow.
-- OTP verification pessimistically locks the latest challenge before increment or consumption.
+- OTP attempts and consumption are atomic in Redis; the verified account update follows in PostgreSQL.
 - Store-admin limit checks serialize on the public subscription row.
 - Monthly coupon usage uses an atomic PostgreSQL upsert with a limit condition.
 
 ### Synchronization and migrations
 
-No TypeORM migration files or migration scripts exist. Public schema creation depends on
-`DB_SYNCHRONIZE`. Tenant DataSources synchronize from entity metadata in non-production when
-`DB_SYNCHRONIZE` is enabled; production additionally requires `DB_SYNCHRONIZE_TENANTS=true`.
-
-Treat synchronization as bootstrap support, not a safe production migration strategy. Existing
-production schemas need an explicit migration process before routine synchronization can be
-disabled permanently. The OTP schema utility in `test/migrate-otp-challenges.ts` is an idempotent
-one-off script, not a general migration framework.
+Run the platform and tenant TypeORM migrations once per deployment; neither schema synchronization
+nor migration execution runs at API startup. Fresh tenant provisioning runs the ordinary tenant
+migrations. The baseline still creates `otp_challenges`, but the Redis-only API does not map or use it.
+Do not mix SQL and Redis OTP replicas. Table retirement is a separate, per-tenant opt-in **after**
+cutover verification. See the [migration runbook](src/database/MIGRATIONS.md#postgresql-otp-retirement)
+for the drain, contract and rollback order.
 
 ## Caching and performance
 
@@ -539,15 +535,17 @@ All responses still send `Cache-Control: no-store`. Cacheable responses add `X-C
 - HTTP responses use compression above 512 bytes.
 - Tenant DataSources and cache loads both use bounded in-memory maps.
 
-Configure Redis `maxmemory` above the working set and use `allkeys-lru`. Evicting a namespace index
-or version key weakens invalidation to the entry TTL.
+Use standalone Redis 7+ with `maxmemory-policy noeviction`. OTP scripts check `INFO memory`; the
+client ACL must permit it. Size `maxmemory` for cache entries **and** OTP state; monitor headroom
+and rejected writes/OOM. Disable RDB/AOF persistence and start with clean storage: never load old
+OTP snapshots or flush this shared database to clear the cache.
 
 ## External integrations
 
 | Integration                   | Purpose                                                                                  | Main implementation                                                | Required configuration                                                                      |
 | ----------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- |
-| PostgreSQL                    | Public registry/platform data and isolated tenant schemas.                               | `src/common/config/data-source.factory.ts`, `TenantManagerService` | `DB_*`, tenant pool and synchronization settings.                                           |
-| Redis                         | Shared response cache, invalidation, and connectivity reporting.                         | `src/common/cache`                                                 | `REDIS_URL`, cache limits, TTLs, and Redis timeouts.                                        |
+| PostgreSQL                    | Public registry/platform data and isolated tenant schemas.                               | `src/database/data-source.factory.ts`, `TenantManagerService`      | `DB_*` and tenant pool settings; synchronization is disabled.                               |
+| Redis                         | OTP state, shared response cache, invalidation, and connectivity reporting.              | `src/common/cache`, `src/modules/email-otp`                        | `REDIS_URL`, cache limits, OTP and cache TTLs, and Redis timeouts.                          |
 | Cloudflare R2                 | Product image upload, delete, public URL generation, quota accounting, and health.       | `src/common/storage`, `ProductsService`                            | `R2_*`, `MAX_FILE_SIZE`, `MAX_PRODUCT_IMAGES`.                                              |
 | Stripe Connect                | Tenant account onboarding and destination-charge order payments.                         | `StripePaymentService`                                             | Stripe secret, publishable key, webhook secret, fee basis points, optional onboarding URLs. |
 | Stripe platform payments      | One-off SaaS plan PaymentIntents, public ledger, refund window, and free-plan downgrade. | payments and subscriptions modules                                 | Same Stripe keys; no Stripe Billing price ids are stored.                                   |
@@ -571,7 +569,7 @@ Never commit `.env` or log secret values.
 
 | Variable                         | Purpose and requirement                                                                                           |
 | -------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `NODE_ENV`                       | Runtime mode. Controls production secret rules and tenant synchronization policy. Example default: `development`. |
+| `NODE_ENV`                       | Runtime mode. Controls production secret rules. Example default: `development`.                                   |
 | `APP_NAME`                       | Application and Swagger title. Required project identity.                                                         |
 | `APP_PORT`                       | HTTP listen port. Example default: `4000`.                                                                        |
 | `API_PREFIX`                     | Global route prefix segment. Example default: `api`.                                                              |
@@ -590,8 +588,8 @@ Never commit `.env` or log secret values.
 | `DB_PORT`                       | PostgreSQL port. Example default: `5432`.                                                                |
 | `DB_USERNAME`                   | Database user. Required.                                                                                 |
 | `DB_PASSWORD`                   | Database password. Required and secret.                                                                  |
-| `DB_SYNCHRONIZE`                | Enables TypeORM schema synchronization. Use only with an understood rollout policy.                      |
-| `DB_SYNCHRONIZE_TENANTS`        | Additional production opt-in for tenant-schema synchronization. Default: `false`.                        |
+| `DB_SYNCHRONIZE`                | Required to be `false` in every environment. Apply platform and tenant migrations instead.               |
+| `DB_SYNCHRONIZE_TENANTS`        | Must remain `false` (default); this is not an opt-in to tenant synchronization.                          |
 | `DB_LOGGING`                    | Enables TypeORM logging.                                                                                 |
 | `DB_SSL`                        | Enables PostgreSQL TLS options.                                                                          |
 | `DB_STATEMENT_TIMEOUT_MS`       | Per-statement PostgreSQL timeout. `0` disables it; example default: `30000`.                             |
@@ -616,12 +614,12 @@ guard do not enforce immediate revocation, so use a non-overlapping cutover or d
 replica before relying on the guarantee. Rotate the access-token secret during a compromise
 cutover when old replicas cannot be drained atomically.
 
-### Redis cache
+### Redis cache and OTP storage
 
 | Variable                         | Purpose and requirement                                                                                  |
 | -------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `REDIS_URL`                      | Redis connection URL. Required by configuration; use `rediss://` for native TLS.                         |
-| `CACHE_ENABLED`                  | Enables cache reads and writes. The Redis store still supplies health and invalidation infrastructure.   |
+| `REDIS_URL`                      | Required shared Redis URL for OTPs and the response cache; use `rediss://` for native TLS.               |
+| `CACHE_ENABLED`                  | Controls response caching only. OTPs use the same Redis command client even when this is `false`.        |
 | `CACHE_MAX_ENTRY_BYTES`          | Maximum serialized value size. Example default: 256 KiB.                                                 |
 | `CACHE_MAX_INFLIGHT`             | Maximum tracked single-flight loads.                                                                     |
 | `CACHE_OPERATION_TIMEOUT_MS`     | Timeout for normal cache commands; failures fall open.                                                   |
@@ -664,14 +662,15 @@ returned or logged.
 | Variable                      | Purpose and requirement                                                           |
 | ----------------------------- | --------------------------------------------------------------------------------- |
 | `OTP_LENGTH`                  | Numeric OTP length. Example default: `6`.                                         |
-| `OTP_EXPIRATION_SECONDS`      | Challenge lifetime. Example default: `600`.                                       |
+| `OTP_TTL_SECONDS`             | Active challenge lifetime in seconds. Defaults to `300` when neither TTL is set.  |
+| `OTP_EXPIRATION_SECONDS`      | Legacy fallback, used only when `OTP_TTL_SECONDS` is unset.                       |
 | `OTP_MAX_ATTEMPTS`            | Failed verification limit per challenge.                                          |
 | `OTP_RESEND_COOLDOWN_SECONDS` | Minimum resend interval.                                                          |
-| `OTP_MAX_REQUESTS`            | Maximum requests in the configured request window.                                |
+| `OTP_MAX_REQUESTS`            | Maximum accepted sends per scoped account/email and purpose in the rolling window. |
 | `OTP_REQUEST_WINDOW_SECONDS`  | Request-rate accounting window.                                                   |
 | `OTP_HASH_SECRET`             | HMAC secret for OTP hashes. Required and secret; production strength rules apply. |
 | `OTP_REQUIRE_EMAIL_VERIFIED`  | When true, password login rejects unverified tenant users.                        |
-| `EMAIL_PROVIDER`              | `smtp`, `log`, or `memory`. Example local value: `log`.                           |
+| `EMAIL_PROVIDER`              | `smtp` (default) for delivery, `log` for development, or `memory` for tests.       |
 | `EMAIL_FROM_ADDRESS`          | Sender address. Required.                                                         |
 | `EMAIL_FROM_NAME`             | Sender display name.                                                              |
 | `SMTP_HOST`                   | Required when `EMAIL_PROVIDER=smtp`.                                              |
@@ -680,7 +679,7 @@ returned or logged.
 | `SMTP_PASSWORD`               | Optional or provider-specific secret; production validation applies when set.     |
 | `SMTP_SECURE`                 | Enables the configured secure SMTP connection behavior.                           |
 
-The log transport does not print OTP codes.
+The log transport records a queue event only; it is not a way to retrieve codes in development.
 
 ### CORS, throttling, logging, and seeding
 
@@ -701,17 +700,18 @@ Run workspace commands from the repository root.
 
 - Node.js 20 or newer and pnpm through Corepack.
 - Reachable PostgreSQL 16 database. Compose does not create PostgreSQL.
-- Reachable Redis. The repository Compose file can start it.
+- Reachable standalone Redis 7+. The repository Compose file can start it.
 - Valid `apps/api/.env` values for PostgreSQL, JWT, R2, Redis, Stripe, OTP, and email.
 
 ### Install and start
 
-PowerShell:
+PowerShell, with a fresh or already migration-managed database:
 
 ```powershell
 pnpm install
 Copy-Item apps/api/.env.example apps/api/.env
-docker compose up -d redis
+docker compose -f apps/docker-compose.yml up -d redis
+pnpm --filter saas_store_api migration:run
 pnpm --filter saas_store_api dev
 ```
 
@@ -722,10 +722,12 @@ runs in Docker, `host.docker.internal` reaches PostgreSQL on the Docker host.
 
 ```powershell
 pnpm --filter saas_store_api build
+pnpm --filter saas_store_api migration:run:prod
 pnpm --filter saas_store_api start:prod
 ```
 
-`start:prod` runs `node dist/main`, so build first.
+`start:prod` runs `node dist/main`, so build first. Run the ordinary migration job once, not per
+replica. Follow the [migration runbook](src/database/MIGRATIONS.md) for release-specific ordering.
 
 ### Quality and test commands
 
@@ -812,6 +814,11 @@ pnpm --dir apps/api exec ts-node -r tsconfig-paths/register test/verify-register
 pnpm --dir apps/api exec ts-node -r tsconfig-paths/register test/verify-email-otp.ts
 ```
 
+For `verify-email-otp.ts`, explicitly export `NODE_ENV=test`, `EMAIL_PROVIDER=memory`, the scratch
+PostgreSQL `DB_HOST=127.0.0.1`, `DB_PORT`, `DB_NAME`, `DB_USERNAME`, `DB_PASSWORD`, and a scratch
+`REDIS_URL=redis://127.0.0.1:<port>`. Apply platform migrations first. The verifier creates and
+removes its own randomly named tenant; it refuses to use implicit database targets.
+
 Run scripts from the repository root as shown. `reset-dev-db.ts` drops tenant schemas and truncates
 public authentication data; do not run it against shared or production databases. `seed-load-test.ts`
 creates the dataset used by repository k6 tests.
@@ -832,8 +839,8 @@ report as executed during the documentation task.
 - Refresh-token rotation uses a stored `jti` and tenant status revalidation.
 - Tenant isolation combines physical schemas, explicit repository scope, JWT matching, cache
   namespaces, and storage prefixes.
-- Email OTP uses HMAC hashing, timing-safe comparison, expiry, attempt limits, resend limits, and
-  locked single consumption.
+- Email OTP uses account- and generation-bound HMACs, timing-safe comparison, expiry, attempt and
+  resend limits, and atomic single consumption in Redis.
 - Global and route-specific rate limits protect health-independent HTTP work; health explicitly
   skips throttling.
 - Stripe webhook signatures use Nest raw-body support.
@@ -844,7 +851,7 @@ report as executed during the documentation task.
 ### Operational behavior
 
 - Health reports PostgreSQL, R2, and Redis cache connectivity.
-- Redis request-path failures are timeout-bounded and fail open.
+- Response-cache errors fail open; explicit OTP requests and verification fail closed on Redis errors.
 - Tenant DataSources close on eviction and application shutdown.
 - Database statement timeout is separate from an HTTP request deadline.
 - Stripe secrets and R2 credentials remain server-side.
@@ -855,8 +862,7 @@ report as executed during the documentation task.
 
 ### Confirmed implementation gaps
 
-1. No migration framework exists. Public and tenant schemas depend on TypeORM synchronization or
-   one-off scripts.
+1. SQL OTP challenges and rate limits are not transferred to Redis; the cutover requires a drain.
 2. `PaymentsModule` provides its own `TenantManagerService`, creating a second tenant DataSource
    cache instead of sharing the tenant module instance.
 3. `R2Module` registers `TenantModule` as a provider rather than importing the module.
@@ -877,14 +883,14 @@ report as executed during the documentation task.
 
 ### Potential improvements requiring design or further investigation
 
-1. Introduce versioned public and tenant migrations with rollout, rollback, and per-tenant status
-   tracking before disabling synchronization.
+1. Keep future tenant migrations compatible with both pre- and post-retirement OTP schemas until
+   retirement has been verified for every tenant.
 2. Share one tenant DataSource manager and correct module imports without changing tenant lifetime
    behavior.
 3. Add a durable Stripe event ledger and replay tooling while preserving current idempotent
    handlers.
 4. Expand live PostgreSQL and E2E coverage for cross-tenant denial, webhook retries, quota races,
-   and production synchronization policy.
+   and production migration cutovers.
 5. Standardize domain error envelopes through a reviewed exception-filter design.
 6. Move slow email and webhook follow-up work to a durable queue if delivery volume requires it.
 7. Harden the container with a reproducible lockfile install, production-only dependencies,
@@ -896,7 +902,7 @@ report as executed during the documentation task.
 - Root modules and guard order: [`src/app.module.ts`](src/app.module.ts)
 - Public entities and global infrastructure: [`src/core.module.ts`](src/core.module.ts)
 - Environment schema: [`src/common/config/env.schema.ts`](src/common/config/env.schema.ts)
-- DataSource options: [`src/common/config/data-source.factory.ts`](src/common/config/data-source.factory.ts)
+- DataSource options: [`src/database/data-source.factory.ts`](src/database/data-source.factory.ts)
 - Cache implementation: [`src/common/cache`](src/common/cache)
 - R2 implementation: [`src/common/storage`](src/common/storage)
 - Authentication: [`src/modules/auth`](src/modules/auth)

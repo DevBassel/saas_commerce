@@ -1,50 +1,30 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { randomUUID } from 'crypto';
-import { IsNull, MoreThanOrEqual } from 'typeorm';
 import { IENV, IOtp } from 'src/common/config/env.interface';
-import { isUniqueViolation } from 'src/common/db/unique-retry';
 import { getTenantContext } from 'src/modules/auth/tenant-context';
-import { TenantManagerService } from 'src/modules/tenants/services/tenant-manager.service';
-import { resolveTenantScope } from 'src/modules/tenants/utils/tenant-scope';
-import { TenantRef } from 'src/modules/tenants/utils/tenant.utils';
+import { TenantIdentity } from 'src/modules/auth/tenant-ref.util';
 import { EmailService } from 'src/modules/email/email.service';
+import { TenantManagerService } from 'src/modules/tenants/services/tenant-manager.service';
+import { requireTenantContext } from 'src/modules/tenants/utils/tenant-scope';
 import { User } from 'src/modules/users/entities/user.entity';
 import { OtpErrorCode, otpError } from './constants/otp.constants';
 import { OtpPurpose } from './constants/otp-purpose.enum';
-import { OtpChallenge } from './entities/otp-challenge.entity';
-import {
-  generateOtpCode,
-  hashOtpCode,
-  verifyOtpCode,
-} from './utils/otp-code.util';
+import { OtpRedisService } from './otp-redis.service';
 
 export interface RequestOtpInput {
   email: string;
   purpose: OtpPurpose;
-  tenant?: TenantRef;
+  tenant?: TenantIdentity;
 }
 
-export interface VerifyOtpInput {
-  email: string;
-  purpose: OtpPurpose;
+export interface VerifyOtpInput extends RequestOtpInput {
   code: string;
-  tenant?: TenantRef;
 }
 
 export interface VerifiedOtp {
-  challenge: OtpChallenge;
   user: User;
 }
 
-type VerifyOutcome =
-  { ok: true; result: VerifiedOtp } | { ok: false; error: OtpErrorCode };
-
-/**
- * Owns OTP generation, storage, throttling counters and atomic consumption.
- * Purpose-specific flows call this service and apply the resulting effect; they
- * never re-implement OTP logic.
- */
 @Injectable()
 export class EmailOtpService {
   private readonly logger = new Logger(EmailOtpService.name);
@@ -53,162 +33,80 @@ export class EmailOtpService {
     private readonly tenantManager: TenantManagerService,
     private readonly emailService: EmailService,
     private readonly config: ConfigService<IENV>,
+    private readonly otpRedis: OtpRedisService,
   ) {}
+
+  private async findRecipient(input: RequestOtpInput) {
+    const tenant = input.tenant ?? requireTenantContext().tenant;
+    if (
+      !Number.isSafeInteger(tenant.id) ||
+      tenant.id <= 0 ||
+      typeof tenant.schemaName !== 'string' ||
+      !tenant.schemaName.trim()
+    ) {
+      throw new ForbiddenException('Tenant context is required');
+    }
+    const users = await this.tenantManager.getRepository(User, tenant);
+    const user = await users.findOneBy({ email: input.email });
+    if (!user) {
+      // An outage must not turn the generic response into an account-existence signal.
+      await this.otpRedis.assertAvailable({
+        tenantId: tenant.id,
+        purpose: input.purpose,
+      });
+      return null;
+    }
+    return {
+      user,
+      target: {
+        tenantId: tenant.id,
+        purpose: input.purpose,
+        identifier: user.email,
+        userId: user.id,
+      },
+    };
+  }
 
   async request(
     input: RequestOtpInput,
   ): Promise<{ success: true; resendCooldownSeconds: number }> {
-    const target = resolveTenantScope(input.tenant);
-    const otp = this.config.getOrThrow<IOtp>('otp');
-    const response = {
-      success: true as const,
-      resendCooldownSeconds: otp.resendCooldownSeconds,
-    };
+    const recipient = await this.findRecipient(input);
+    const { expirationSeconds, resendCooldownSeconds } =
+      this.config.getOrThrow<IOtp>('otp');
+    const response = { success: true as const, resendCooldownSeconds };
+    if (!recipient) return response;
 
-    const [challengeRepo, userRepo] = await Promise.all([
-      this.tenantManager.getRepository(OtpChallenge, target),
-      this.tenantManager.getRepository(User, target),
-    ]);
+    const { target, user } = recipient;
+    const code = await this.otpRedis.resendOtp(target);
+    if (code === null) return response;
 
-    const user = await userRepo.findOneBy({ email: input.email });
-    // Anti-enumeration: unknown emails get the same generic response and no send.
-    if (!user) return response;
-
-    const now = new Date();
-
-    const windowStart = new Date(
-      now.getTime() - otp.requestWindowSeconds * 1000,
-    );
-    const windowCount = await challengeRepo.count({
-      where: {
-        userId: user.id,
-        purpose: input.purpose,
-        createdAt: MoreThanOrEqual(windowStart),
-      },
-    });
-    if (windowCount >= otp.maxRequests) return response;
-
-    const active = await challengeRepo.findOne({
-      where: { userId: user.id, purpose: input.purpose },
-      order: { createdAt: 'DESC' },
-    });
-    if (
-      active?.lastSentAt &&
-      now.getTime() - active.lastSentAt.getTime() <
-        otp.resendCooldownSeconds * 1000
-    ) {
-      return response;
-    }
-
-    const id = randomUUID();
-    const code = generateOtpCode(otp.length);
-    const codeHash = hashOtpCode(otp.hashSecret, id, code);
-    const expiresAt = new Date(now.getTime() + otp.expirationSeconds * 1000);
-
-    let created = false;
-    try {
-      await challengeRepo.manager.transaction(async (manager) => {
-        const repo = manager.getRepository(OtpChallenge);
-        await repo.update(
-          { userId: user.id, purpose: input.purpose, consumedAt: IsNull() },
-          { consumedAt: now },
-        );
-        await repo.insert(
-          repo.create({
-            id,
-            userId: user.id,
-            email: input.email,
-            purpose: input.purpose,
-            codeHash,
-            expiresAt,
-            attempts: 0,
-            maxAttempts: otp.maxAttempts,
-            requestCount: windowCount + 1,
-            lastSentAt: now,
-            consumedAt: null,
-          }),
-        );
-      });
-      created = true;
-    } catch (error) {
-      // A concurrent request won the (userId, purpose) active-challenge race.
-      if (!isUniqueViolation(error)) throw error;
-    }
-
-    if (!created) return response;
-
+    const currentTenant = getTenantContext()?.tenant;
     try {
       await this.emailService.sendOtpEmail({
         to: user.email,
         code,
         purpose: input.purpose,
-        expiresInSeconds: otp.expirationSeconds,
-        storeName: getTenantContext()?.tenant?.name,
+        expiresInSeconds: expirationSeconds,
+        storeName:
+          currentTenant?.id === target.tenantId
+            ? currentTenant.name
+            : undefined,
       });
     } catch {
       this.logger.error(
         `OTP email delivery failed for user=${user.id} purpose=${input.purpose}`,
       );
     }
-
     return response;
   }
 
   async verify(input: VerifyOtpInput): Promise<VerifiedOtp> {
-    const target = resolveTenantScope(input.tenant);
-    const otp = this.config.getOrThrow<IOtp>('otp');
+    const recipient = await this.findRecipient(input);
+    if (!recipient) throw otpError(OtpErrorCode.INVALID);
 
-    const [challengeRepo, userRepo] = await Promise.all([
-      this.tenantManager.getRepository(OtpChallenge, target),
-      this.tenantManager.getRepository(User, target),
-    ]);
-
-    const user = await userRepo.findOneBy({ email: input.email });
-    if (!user) throw otpError(OtpErrorCode.INVALID);
-
-    const outcome = await challengeRepo.manager.transaction(
-      async (manager): Promise<VerifyOutcome> => {
-        const repo = manager.getRepository(OtpChallenge);
-        const challenge = await repo
-          .createQueryBuilder('challenge')
-          .where('challenge.userId = :userId', { userId: user.id })
-          .andWhere('challenge.purpose = :purpose', { purpose: input.purpose })
-          .orderBy('challenge.createdAt', 'DESC')
-          .setLock('pessimistic_write')
-          .limit(1)
-          .getOne();
-
-        if (!challenge) return { ok: false, error: OtpErrorCode.INVALID };
-        if (challenge.consumedAt != null) {
-          return { ok: false, error: OtpErrorCode.ALREADY_USED };
-        }
-
-        const now = new Date();
-        if (challenge.expiresAt.getTime() <= now.getTime()) {
-          return { ok: false, error: OtpErrorCode.EXPIRED };
-        }
-        if (challenge.attempts >= challenge.maxAttempts) {
-          return { ok: false, error: OtpErrorCode.TOO_MANY_ATTEMPTS };
-        }
-
-        const matches = verifyOtpCode(
-          otp.hashSecret,
-          challenge.id,
-          input.code,
-          challenge.codeHash,
-        );
-        if (!matches) {
-          await repo.increment({ id: challenge.id }, 'attempts', 1);
-          return { ok: false, error: OtpErrorCode.INVALID };
-        }
-
-        await repo.update({ id: challenge.id }, { consumedAt: now });
-        challenge.consumedAt = now;
-        return { ok: true, result: { challenge, user } };
-      },
-    );
-
-    if (!outcome.ok) throw otpError(outcome.error);
-    return outcome.result;
+    const { target, user } = recipient;
+    const result = await this.otpRedis.verifyOtp(target, input.code);
+    if (result !== 'verified') throw otpError(result);
+    return { user };
   }
 }
